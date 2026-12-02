@@ -14,7 +14,7 @@ docker run --rm \
   -e TEST_HOSTNAME -e "TEST_EDITION=${TEST_EDITION:-ce}" -e "TEST_PORT=${TEST_PORT:-28913}" \
   docker:27-cli sh -ec '
     apk add --no-cache bash openssl curl python3 >/dev/null
-    cp /source/init-seafile13ce.sh /source/init-seafile13pro-fixed-v2.sh .
+    cp /source/init-seafile13ce.sh /source/init-seafile13pro.sh .
     mkdir tests
     cp /source/tests/integration.sh tests/
     bash tests/integration.sh

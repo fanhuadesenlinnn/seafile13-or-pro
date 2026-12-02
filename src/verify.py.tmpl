@@ -1,0 +1,161 @@
+"""Public-route smoke tests. Delete only resources created by this invocation."""
+import io
+import json
+import os
+import sys
+import time
+import uuid
+from urllib.parse import quote, urlsplit
+import requests
+
+base = os.environ['SEAFILE_SERVER_PROTOCOL'] + '://' + os.environ['SEAFILE_SERVER_HOSTNAME']
+session = requests.Session()
+session.trust_env = False
+limit = int(os.getenv('VERIFY_TIMEOUT') or '300')
+if limit <= 0:
+    raise SystemExit('VERIFY_TIMEOUT 必须为正整数')
+
+class CheckError(Exception):
+    pass
+
+def request(method, path, **kwargs):
+    target = path if path.startswith(('http://', 'https://')) else base + path
+    # Do not leak API tokens to an unexpected file-service host or HTTP downgrade.
+    if urlsplit(target).netloc != urlsplit(base).netloc or urlsplit(target).scheme != urlsplit(base).scheme:
+        raise CheckError('服务生成的 URL 与主地址不一致；请检查 FILE_SERVER_ROOT/网页 URL 设置')
+    r = session.request(method, target, timeout=20, allow_redirects=False, **kwargs)
+    if not 200 <= r.status_code < 300:
+        raise CheckError(f'{method}: HTTP {r.status_code}')
+    return r
+
+def wait(label, fn):
+    deadline = time.monotonic() + limit
+    while True:
+        try:
+            value = fn()
+            print('PASS ' + label, flush=True)
+            return value
+        except Exception as exc:
+            if time.monotonic() >= deadline:
+                detail = str(exc) if isinstance(exc, CheckError) else type(exc).__name__
+                raise CheckError(f'{label} 超时：{detail}') from None
+            time.sleep(3)
+
+def check_text(path, content):
+    if content not in request('GET', path).text:
+        raise CheckError('响应内容不匹配')
+
+repo = wiki = None
+failed = False
+try:
+    wait('Seafile 主地址', lambda: check_text('/api2/ping/', 'pong'))
+    ping_headers = {k.lower(): v for k, v in request('GET', '/api2/ping/').headers.items()}
+    leaked = [h for h in ('server', 'via', 'x-powered-by') if h in ping_headers]
+    if leaked:
+        raise CheckError('响应头仍暴露服务端指纹: ' + ', '.join(leaked))
+    if session.get(base + '/onlyofficeds/info/info.json', timeout=20, allow_redirects=False).status_code != 404:
+        raise CheckError('ONLYOFFICE info 端点未被屏蔽')
+    print('PASS 响应头指纹清理与敏感探测路径拦截', flush=True)
+    wait('SeaDoc 主地址', lambda: check_text('/sdoc-server/', 'Welcome to sdoc-server'))
+    wait('SeaDoc Socket.IO 握手', lambda: check_text('/socket.io/?EIO=4&transport=polling', '"sid"'))
+    wait('ONLYOFFICE 健康', lambda: check_text('/onlyofficeds/healthcheck', 'true'))
+    wait('ONLYOFFICE 编辑器脚本', lambda: check_text('/onlyofficeds/web-apps/apps/api/documents/api.js', 'DocsAPI'))
+    wait('Notification 主地址', lambda: check_text('/notification/ping', 'pong'))
+    wait('Thumbnail 主地址', lambda: check_text('/thumbnail/ping', 'pong'))
+    username = os.getenv('VERIFY_USERNAME') or os.environ['INIT_SEAFILE_ADMIN_EMAIL']
+    password = os.getenv('VERIFY_PASSWORD') or os.environ['INIT_SEAFILE_ADMIN_PASSWORD']
+    token = os.getenv('VERIFY_TOKEN') or request('POST', '/api2/auth-token/', data={'username': username, 'password': password}).json()['token']
+    session.headers['Authorization'] = 'Token ' + token
+    request('GET', '/api2/account/info/')
+    print('PASS 用户登录', flush=True)
+    name = 'deploy-check-' + uuid.uuid4().hex
+    repo = request('POST', '/api2/repos/', data={'name': name, 'desc': 'Temporary deployment verification'}).json()['repo_id']
+@@VERIFY_EXTRA_PAYLOAD_INIT@@
+    upload = request('GET', f'/api2/repos/{repo}/upload-link/').json()
+    request('POST', upload, data={'parent_dir': '/'}, files={'file': ('check.txt', payload, 'text/plain')})
+    download = request('GET', f'/api2/repos/{repo}/file/', params={'p': '/check.txt'}).json()
+    if request('GET', download).content != payload:
+        raise CheckError('上传下载内容不一致')
+    print('PASS 资料库创建、上传、下载内容校验', flush=True)
+
+    # API token is not a WebDAV password. A separate app password may be supplied.
+    dav = requests.Session()
+    dav.trust_env = False
+    dav.auth = (os.getenv('VERIFY_WEBDAV_USERNAME') or username, os.getenv('VERIFY_WEBDAV_PASSWORD') or password)
+    davroot = base + '/seafdav/'
+    def dav_request(method, path, expected, **kwargs):
+        r = dav.request(method, davroot + path, timeout=30, allow_redirects=False, **kwargs)
+        if r.status_code not in expected:
+            raise CheckError(f'WebDAV {method}: HTTP {r.status_code}')
+        return r
+    def dav_list():
+        dav_request('PROPFIND', '', (207,), headers={'Depth': '1'})
+        if dav_request('GET', quote(name) + '/check.txt', (200,)).content != payload:
+            raise CheckError('WebDAV 读取内容不一致')
+    wait('WebDAV 认证、PROPFIND、读取', dav_list)
+    dav_path = quote(name) + '/dav-check.txt'
+    dav_new = quote(name) + '/dav-moved.txt'
+    dav_request('PUT', dav_path, (201, 204), data=payload)
+    dav_request('MOVE', dav_path, (201, 204), headers={'Destination': davroot + dav_new, 'Overwrite': 'F'})
+    if dav_request('GET', dav_new, (200,)).content != payload:
+        raise CheckError('WebDAV 移动后内容不一致')
+    dav_request('DELETE', dav_new, (200, 204))
+    print('PASS WebDAV 写入、重命名、内容校验、删除', flush=True)
+
+    # Use real PNG data and route through the independent thumbnail server.
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new('RGB', (640, 480), (40, 120, 200)).save(buf, format='PNG')
+    request('POST', upload, data={'parent_dir': '/'}, files={'file': ('check.png', buf.getvalue(), 'image/png')})
+    def thumbnail():
+        r = request('GET', f'/thumbnail/{repo}/256/check.png')
+        if not r.headers.get('Content-Type', '').startswith('image/'):
+            raise CheckError('缩略图未返回图像')
+        im = Image.open(io.BytesIO(r.content))
+        im.load()
+        if max(im.size) > 256 or min(im.size) == 0:
+            raise CheckError('缩略图尺寸异常')
+    wait('实际图片缩略图生成', thumbnail)
+
+    meta = f'/api/v2.1/repos/{repo}/metadata/'
+    request('PUT', meta, json={'enabled': True})
+    views = request('GET', meta + 'views/').json()['views']
+    view_id = views[0]['_id']
+    def metadata():
+        r = request('GET', meta + 'records/', params={'view_id': view_id}).json()
+        if 'check.png' not in json.dumps(r):
+            raise CheckError('元数据还未索引测试文件')
+    wait('Metadata 文件记录初始化', metadata)
+    request('POST', upload, data={'parent_dir': '/'}, files={'file': ('metadata-new.txt', payload, 'text/plain')})
+    def metadata_update():
+        r = request('GET', meta + 'records/', params={'view_id': view_id}).json()
+        if 'metadata-new.txt' not in json.dumps(r):
+            raise CheckError('元数据还未更新')
+    wait('Metadata 增量更新', metadata_update)
+@@VERIFY_EXTRA_CHECK_BLOCK@@
+    info = request('POST', '/api/v2.1/wikis2/', json={'name': 'deploy-wiki-' + uuid.uuid4().hex}).json()
+    wiki = info.get('id') or info.get('wiki_id') or info.get('repo_id')
+    if not wiki:
+        raise CheckError('知识库未返回 ID')
+    page = request('POST', f'/api/v2.1/wiki2/{wiki}/pages/', json={'page_name': 'Deployment check'}).json()['file_info']
+    detail = request('GET', f'/api/v2.1/wiki2/{wiki}/page/{page["page_id"]}/').json()
+    if not detail.get('seadoc_access_token'):
+        raise CheckError('知识库缺少 SeaDoc 令牌')
+    print('PASS Wiki 创建、页面创建、SeaDoc 令牌签发', flush=True)
+    print('待浏览器验收：SeaDoc 双人协作及持久化、Office 编辑保存回调、实时通知与客户端同步。', flush=True)
+except Exception as exc:
+    failed = True
+    # Requests exceptions can include token-bearing URLs; never print their raw values.
+    print('FAIL ' + (str(exc) if isinstance(exc, CheckError) else type(exc).__name__), file=sys.stderr)
+finally:
+    for kind, identifier in [('wiki2', wiki), ('repo', repo)]:
+        if identifier:
+            path = f'/api/v2.1/wiki2/{identifier}/' if kind == 'wiki2' else f'/api2/repos/{identifier}/'
+            try:
+                request('DELETE', path)
+                print('CLEAN ' + kind, flush=True)
+            except Exception:
+                failed = True
+                print(f'FAIL 请手动清理本次测试对象 {kind}: {identifier}', file=sys.stderr)
+if failed:
+    sys.exit(1)

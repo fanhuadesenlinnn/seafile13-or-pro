@@ -1,0 +1,156 @@
+ENV_KEYS=(@@ENV_KEYS@@)
+
+is_valid_port() {
+  [[ "$1" =~ ^[1-9][0-9]{0,4}$ && "$1" -le 65535 ]]
+}
+
+is_valid_ipv4() {
+  local ip="$1"
+  [[ "$ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || return 1
+  local IFS=. a b c d oct
+  read -r a b c d <<< "$ip"
+  for oct in "$a" "$b" "$c" "$d"; do
+    [[ ${#oct} -gt 1 && "$oct" == 0* ]] && return 1
+    (( 10#$oct <= 255 )) || return 1
+  done
+}
+
+is_valid_ipv6() {
+  local ip="$1"
+  [[ "$ip" == *:* && "$ip" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
+  [[ "$ip" != *:::* ]] || return 1
+  if [[ "$ip" == :* && "$ip" != ::* ]]; then return 1; fi
+  if [[ "$ip" == *: && "$ip" != *:: ]]; then return 1; fi
+  local has_compress=0
+  if [[ "$ip" == *::* ]]; then
+    has_compress=1
+    local rest="${ip#*::}"
+    [[ "$rest" != *::* ]] || return 1
+  fi
+  local normalized="${ip//::/:}"
+  normalized="${normalized#:}"
+  normalized="${normalized%:}"
+  local count=0 group
+  if [[ -n "$normalized" ]]; then
+    local IFS=:
+    local groups=()
+    read -r -a groups <<< "$normalized"
+    for group in "${groups[@]}"; do
+      [[ ${#group} -ge 1 && ${#group} -le 4 ]] || return 1
+      count=$((count + 1))
+    done
+  fi
+  if [[ "$has_compress" == 1 ]]; then
+    (( count <= 7 ))
+  else
+    (( count == 8 ))
+  fi
+}
+
+is_valid_cidr() {
+  local entry="$1" ip prefix
+  if [[ "$entry" == */* ]]; then
+    ip="${entry%/*}"
+    prefix="${entry#*/}"
+    [[ "$prefix" =~ ^[0-9]{1,3}$ ]] || return 1
+    [[ ${#prefix} -gt 1 && "$prefix" == 0* ]] && return 1
+    if is_valid_ipv4 "$ip"; then
+      (( 10#$prefix <= 32 ))
+    elif is_valid_ipv6 "$ip"; then
+      (( 10#$prefix <= 128 ))
+    else
+      return 1
+    fi
+  else
+    is_valid_ipv4 "$entry" || is_valid_ipv6 "$entry"
+  fi
+}
+
+resolve_image() {
+  local img="$1" prefix="$2"
+  if [[ -z "$prefix" ]]; then
+    printf '%s' "$img"
+    return
+  fi
+  local first="${img%%/*}"
+  # Keep images that already specify an explicit registry (contains '.', ':', or 'localhost').
+  if [[ "$img" == */* && ( "$first" == *.* || "$first" == *:* || "$first" == localhost ) ]]; then
+    printf '%s' "$img"
+    return
+  fi
+  # Official Docker Hub single-segment images need 'library/' for many proxy registries.
+  if [[ "$img" != */* ]]; then
+    printf '%s' "${prefix}library/${img}"
+  else
+    printf '%s' "${prefix}${img}"
+  fi
+}
+
+load_env() {
+  local file="$1" line key val seen=' ' k allowed
+  [[ -f "$file" && ! -L "$file" ]] || fail '配置文件不存在或为符号链接'
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" == *=* ]] || fail '配置必须为 KEY=value 格式'
+    key="${line%%=*}"; val="${line#*=}"
+    allowed=0
+    for k in "${ENV_KEYS[@]}"; do
+      if [[ "$k" == "$key" ]]; then allowed=1; break; fi
+    done
+    [[ "$allowed" == 1 ]] || fail "未知配置键: $key"
+    [[ "$seen" != *" $key "* ]] || fail "重复配置键: $key"
+    seen="$seen$key "
+    # No shell execution, Compose interpolation or quote ambiguities in stored values.
+    [[ "$val" =~ ^[A-Za-z0-9_./:@,+=\ -]*$ ]] || fail "配置 $key 含不支持字符；使用未加引号的纯文本值"
+    export "$key=$val"
+  done < "$file"
+  for key in "${ENV_KEYS[@]}"; do
+    [[ "$seen" == *" $key "* ]] || fail ".env 缺少 $key"
+    [[ "$key" == IMAGE_PREFIX || -n "${!key}" ]] || fail ".env 中 $key 不能为空"
+  done
+@@EDITION_ENV_VALIDATION@@
+  [[ "$COMPOSE_PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ && "$CONTAINER_PREFIX" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || fail '项目名或容器前缀格式错误'
+  [[ "$DOCKER_COMMAND" =~ ^[A-Za-z0-9_./-]+$ && "$DOCKER_COMPOSE_COMMAND" =~ ^[A-Za-z0-9_./\ -]+$ ]] || fail 'Docker 命令只能是可执行文件及普通参数'
+  is_valid_ipv4 "$CADDY_BIND_ADDRESS" || is_valid_ipv6 "$CADDY_BIND_ADDRESS" || fail '绑定地址必须是合法 IPv4 或 IPv6'
+  [[ "$SEAFILE_SERVER_PROTOCOL" == http || "$SEAFILE_SERVER_PROTOCOL" == https ]] || fail '协议必须为 http/https'
+  [[ "$EXTERNAL_REVERSE_PROXY" == 0 || "$EXTERNAL_REVERSE_PROXY" == 1 ]] || fail 'EXTERNAL_REVERSE_PROXY 必须为 0/1'
+  [[ "$SEAFILE_SERVER_HOSTNAME" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*(:[1-9][0-9]{0,4})?$ ]] || fail '无效主机名'
+  if [[ "$SEAFILE_SERVER_HOSTNAME" == *:* ]]; then
+    is_valid_port "${SEAFILE_SERVER_HOSTNAME##*:}" || fail '主机名中的端口无效'
+  fi
+  for key in CADDY_HOST_PORT CADDY_CONTAINER_PORT; do
+    is_valid_port "${!key}" || fail "无效端口 $key"
+  done
+  for key in MD_FILE_COUNT_LIMIT THUMBNAIL_IMAGE_ORIGINAL_SIZE_LIMIT; do
+    [[ "${!key}" =~ ^[1-9][0-9]*$ ]] || fail "无效正整数 $key"
+  done
+  [[ ${#JWT_PRIVATE_KEY} -ge 32 && ${#ONLYOFFICE_JWT_SECRET} -ge 32 ]] || fail 'JWT 密钥长度至少 32'
+  [[ -z "$IMAGE_PREFIX" || "$IMAGE_PREFIX" =~ ^[A-Za-z0-9][A-Za-z0-9.:-]*/$ ]] || fail '镜像代理格式为 registry[:port]/'
+  local host="${SEAFILE_SERVER_HOSTNAME%%:*}" expected site
+  if [[ "$EXTERNAL_REVERSE_PROXY" == 0 ]]; then
+    expected="$host:$CADDY_HOST_PORT"
+    [[ "$SEAFILE_SERVER_PROTOCOL:$CADDY_HOST_PORT" != http:80 && "$SEAFILE_SERVER_PROTOCOL:$CADDY_HOST_PORT" != https:443 ]] || expected="$host"
+    [[ "$SEAFILE_SERVER_HOSTNAME" == "$expected" && "$CADDY_SITE" == "$SEAFILE_SERVER_PROTOCOL://$host" ]] || fail '直出模式的主地址、端口及 Caddy 站点不一致'
+    if [[ "$SEAFILE_SERVER_PROTOCOL" == https ]]; then
+      [[ "$CADDY_CONTAINER_PORT" == 443 && "$CADDY_HOST_PORT" == 443 && ! "$host" =~ ^[0-9.]+$ && "$host" != localhost ]] || fail '自动 HTTPS 需要域名及标准公网 80/443；其它情况请用外部反代'
+    else
+      [[ "$CADDY_CONTAINER_PORT" == 80 ]] || fail 'HTTP 内部端口必须为 80'
+    fi
+  else
+    [[ "$CADDY_CONTAINER_PORT" == 80 ]] || fail '外部反代模式内部端口必须为 80'
+    # A site list is deliberately constrained to HTTP hostnames/IPs, no directives.
+    local sites="${CADDY_SITE//,/ }"
+    for site in $sites; do
+      [[ "$site" =~ ^http://[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || fail '外部反代 CADDY_SITE 只能是 http://主机 的逗号分隔列表'
+    done
+    [[ ", ${CADDY_SITE}, " == *", http://$host, "* ]] || fail 'CADDY_SITE 必须包含主地址对应的 http://主机'
+  fi
+  for site in $CADDY_TRUSTED_PROXIES; do
+    is_valid_cidr "$site" || fail '可信代理请使用合法 IPv4/IPv6 或 CIDR'
+  done
+  # Drop ambient Compose options; every managed setting now comes from .env.
+  unset COMPOSE_FILE COMPOSE_PATH_SEPARATOR COMPOSE_PROFILES
+  read -r -a COMPOSE_CMD <<< "$DOCKER_COMPOSE_COMMAND"
+}
+dc() { "${COMPOSE_CMD[@]}" --env-file .env -f docker-compose.yml -p "$COMPOSE_PROJECT_NAME" "$@"; }

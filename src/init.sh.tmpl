@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# Seafile 13 @@EDITION_FULL@@. Bash 3.2+, OpenSSL, Docker Compose v2.20+.
+# One distributable script; no template downloads and no host Python dependency.
+# Generated from src/ by build.py -- do not edit directly.
+set -euo pipefail
+umask 077
+
+# 配置说明：修改 ${变量名:-默认值} 中的“默认值”即可，也可以传入同名环境变量。
+# 仅首次部署：环境变量优先；已有 .env 或数据时拒绝覆盖，请选择空目录。
+# 管理员密码、数据库密码和 JWT 密钥自动随机生成，无需填写。
+
+# ==================== 常用修改配置 ====================
+# 部署目录：保存配置和数据；运行时指定的第一个目录参数优先。
+DEPLOY_DIR="${DEPLOY_DIR:-@@DEFAULT_DEPLOY_DIR@@}"
+# 访问域名或内网 IPv4，例如 files.example.com 或 192.168.1.100；不带协议和端口。
+# 留空尝试检测本机 IP；建议明确填写，宿主机和容器都必须能访问此地址。
+SEAFILE_SERVER_HOSTNAME="${SEAFILE_SERVER_HOSTNAME:-}"
+# 用户访问协议：http / https；通过公网 HTTPS 反代访问时填 https。
+SEAFILE_SERVER_PROTOCOL="${SEAFILE_SERVER_PROTOCOL:-http}"
+# 0=Caddy 直接提供访问；1=已有 Nginx/OpenResty/FRP 反代，内层使用 HTTP。
+EXTERNAL_REVERSE_PROXY="${EXTERNAL_REVERSE_PROXY:-0}"
+# 本机入口端口：留空时 HTTP/外部反代为 28080，Caddy 直出 HTTPS 为 443。
+CADDY_HOST_PORT="${CADDY_HOST_PORT:-}"
+# 管理员登录邮箱；初始密码部署后在 .env 中查看。
+INIT_SEAFILE_ADMIN_EMAIL="${INIT_SEAFILE_ADMIN_EMAIL:-admin@example.com}"
+# 镜像下载代理：留空直连；例如 mirror.example.com，不带 http:// 或 https://。
+IMAGE_PREFIX="${IMAGE_PREFIX:-}"
+# 容器名称前缀：部署多个实例时，分别设置不同前缀、部署目录和入口端口。
+CONTAINER_PREFIX="${CONTAINER_PREFIX:-@@DEFAULT_CONTAINER_PREFIX@@}"
+
+# ==================== 一般不需要修改配置 ====================
+# 时区：中国大陆一般保持 Asia/Shanghai。
+TIME_ZONE="${TIME_ZONE:-Asia/Shanghai}"
+# 0=生成文件并部署；1=只生成文件，稍后手动执行部署目录中的 deploy.sh。
+GENERATE_ONLY="${GENERATE_ONLY:-0}"
+@@EXTRA_CONFIG_BLOCK@@
+# --- 反向代理细节：通常留默认值；使用外部反代时检查可信代理地址 ---
+# 容器内部入口端口：留空自动选择 80/443，与本机入口端口不同。
+CADDY_CONTAINER_PORT="${CADDY_CONTAINER_PORT:-}"
+# 本机监听地址：0.0.0.0 接受各网卡访问；仅同机反代可按需设为 127.0.0.1 或 ::1。
+CADDY_BIND_ADDRESS="${CADDY_BIND_ADDRESS:-0.0.0.0}"
+# 站点：留空按主地址生成；外部反代可填 http://域名, http://内网IP。
+CADDY_SITE="${CADDY_SITE:-}"
+# 可信代理：外部反代时填写 Caddy 实际看到的来源 IP/CIDR（支持 IPv4/IPv6），多个用空格隔开。
+CADDY_TRUSTED_PROXIES="${CADDY_TRUSTED_PROXIES:-127.0.0.1/32}"
+
+# --- Docker 命令：普通 Docker 和懒猫微服通常可以自动识别 ---
+# 留空优先选择 pg-docker，不存在则使用 docker。
+DOCKER_COMMAND="${DOCKER_COMMAND:-}"
+# 留空使用上面的命令 + compose；也可填写 pg-docker-compose 等独立命令。
+DOCKER_COMPOSE_COMMAND="${DOCKER_COMPOSE_COMMAND:-}"
+
+# --- 镜像版本：首次部署需要固定版本或 digest 时修改 ---
+SEAFILE_IMAGE="${SEAFILE_IMAGE:-@@DEFAULT_SEAFILE_IMAGE@@}" # @@SEAFILE_IMAGE_COMMENT@@
+SEAFILE_DB_IMAGE="${SEAFILE_DB_IMAGE:-mariadb:10.11}" # 数据库
+SEAFILE_REDIS_IMAGE="${SEAFILE_REDIS_IMAGE:-redis:7-alpine}" # 缓存与事件队列
+SEAFILE_CADDY_IMAGE="${SEAFILE_CADDY_IMAGE:-caddy:2-alpine}" # 统一访问入口（使用静态 Caddyfile，无需挂载 docker.sock）
+@@EXTRA_IMAGE_CONFIG_BLOCK@@SEADOC_IMAGE="${SEADOC_IMAGE:-seafileltd/sdoc-server:2.0-latest}" # 在线文档与 Wiki
+ONLYOFFICE_IMAGE="${ONLYOFFICE_IMAGE:-onlyoffice/documentserver:8.1.0.1}" # Office 预览与编辑（已实测 8.1.0.1）
+MD_IMAGE="${MD_IMAGE:-seafileltd/seafile-md-server:13.0-latest}" # 文件扩展属性
+NOTIFICATION_SERVER_IMAGE="${NOTIFICATION_SERVER_IMAGE:-seafileltd/notification-server:13.0-latest}" # 实时通知
+THUMBNAIL_SERVER_IMAGE="${THUMBNAIL_SERVER_IMAGE:-seafileltd/thumbnail-server:13.0-latest}" # 独立缩略图服务
+
+# --- 功能限制：按资料库大小和服务器资源调整 ---
+MD_FILE_COUNT_LIMIT="${MD_FILE_COUNT_LIMIT:-100000}" # 单个资料库启用元数据管理的文件数上限
+THUMBNAIL_IMAGE_ORIGINAL_SIZE_LIMIT="${THUMBNAIL_IMAGE_ORIGINAL_SIZE_LIMIT:-256}" # 缩略图服务允许的原图大小上限，单位 MB
+# ==================== 配置区结束 ====================
+fail() { echo "错误: $*" >&2; exit 2; }
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+  cat <<'HELP'
+用法: bash @@SCRIPT_NAME@@ [部署目录]
+仅初始化新部署，可设置配置区的同名环境变量；已有部署目录不会覆盖。
+GENERATE_ONLY=1 只生成配置，不访问 Docker daemon、不拉取镜像。
+PULL=1 显式拉取镜像；DEPLOY_TIMEOUT=600；VERIFY_TIMEOUT=300。
+生成后: ./deploy.sh 执行初始化；./verify.sh 验收；./compose.sh ps 查看状态。
+HELP
+  exit 0
+fi
+[[ $# -le 1 ]] || fail '最多接受一个部署目录参数'
+[[ "$GENERATE_ONLY" == 0 || "$GENERATE_ONLY" == 1 ]] || fail 'GENERATE_ONLY 必须为 0 或 1'
+command -v openssl >/dev/null || fail '需要 openssl'
+mkdir -p "${1:-$DEPLOY_DIR}"
+TARGET="$(cd "${1:-$DEPLOY_DIR}" && pwd)"
+# Reject a concurrent generator/deployer; stale locks are removable after checking processes.
+mkdir "$TARGET/.operation-lock" 2>/dev/null || fail '已有操作或遗留 .operation-lock；确认无操作后再移除锁目录'
+STAGE=''
+DEPLOY_TARGET="$TARGET"
+cleanup_generator() {
+  rm -f "$DEPLOY_TARGET/.env.new"
+  if [[ -n "$STAGE" && "$STAGE" == "$DEPLOY_TARGET"/.generated.* ]]; then rm -rf "$STAGE"; fi
+  rmdir "$DEPLOY_TARGET/.operation-lock" 2>/dev/null || true
+}
+trap cleanup_generator EXIT
+for entry in "$TARGET"/* "$TARGET"/.[!.]* "$TARGET"/..?*; do
+  [[ -e "$entry" || -L "$entry" ]] || continue
+  [[ "$entry" == "$TARGET/.operation-lock" ]] || fail '本脚本只初始化新部署；请使用空部署目录，或自行清理旧目录后重试'
+done
+if [[ -z "$SEAFILE_SERVER_HOSTNAME" ]]; then
+  if [[ "$(uname -s)" == Darwin ]]; then
+    SEAFILE_SERVER_HOSTNAME="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
+  elif command -v ip >/dev/null; then
+    SEAFILE_SERVER_HOSTNAME="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
+  fi
+fi
+[[ -n "$SEAFILE_SERVER_HOSTNAME" ]] || fail '请设置 SEAFILE_SERVER_HOSTNAME 为可从宿主机和容器访问的域名或 IPv4'
+[[ "$SEAFILE_SERVER_HOSTNAME" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || fail '首次主机名不带协议、路径和端口'
+if [[ "$EXTERNAL_REVERSE_PROXY" == 1 ]]; then
+  CADDY_HOST_PORT="${CADDY_HOST_PORT:-28080}"
+  CADDY_CONTAINER_PORT="${CADDY_CONTAINER_PORT:-80}"
+  CADDY_SITE="${CADDY_SITE:-http://$SEAFILE_SERVER_HOSTNAME}"
+else
+  if [[ "$SEAFILE_SERVER_PROTOCOL" == https ]]; then
+    CADDY_HOST_PORT="${CADDY_HOST_PORT:-443}"
+    CADDY_CONTAINER_PORT="${CADDY_CONTAINER_PORT:-443}"
+  else
+    CADDY_HOST_PORT="${CADDY_HOST_PORT:-28080}"
+    CADDY_CONTAINER_PORT="${CADDY_CONTAINER_PORT:-80}"
+  fi
+  CADDY_SITE="${CADDY_SITE:-$SEAFILE_SERVER_PROTOCOL://$SEAFILE_SERVER_HOSTNAME}"
+  if [[ "$SEAFILE_SERVER_PROTOCOL:$CADDY_HOST_PORT" != http:80 && "$SEAFILE_SERVER_PROTOCOL:$CADDY_HOST_PORT" != https:443 ]]; then
+    SEAFILE_SERVER_HOSTNAME="$SEAFILE_SERVER_HOSTNAME:$CADDY_HOST_PORT"
+  fi
+fi
+CADDY_SITE="$(printf '%s' "$CADDY_SITE" | sed 's/,[[:space:]]*/, /g')"
+CONTAINER_PREFIX="${CONTAINER_PREFIX%-}"
+if [[ -z "$DOCKER_COMMAND" ]]; then
+  if command -v pg-docker >/dev/null; then DOCKER_COMMAND=pg-docker; else DOCKER_COMMAND=docker; fi
+fi
+DOCKER_COMPOSE_COMMAND="${DOCKER_COMPOSE_COMMAND:-$DOCKER_COMMAND compose}"
+IMAGE_PREFIX="${IMAGE_PREFIX%/}"
+[[ -z "$IMAGE_PREFIX" ]] || IMAGE_PREFIX="$IMAGE_PREFIX/"
+COMPOSE_PROJECT_NAME="$(printf '%s' "$CONTAINER_PREFIX" | tr '[:upper:].' '[:lower:]_')"
+DEPLOYMENT_KIND=@@DEPLOYMENT_KIND@@
+@@PRO_INIT_BLOCK@@for key in INIT_SEAFILE_MYSQL_ROOT_PASSWORD SEAFILE_MYSQL_DB_PASSWORD REDIS_PASSWORD INIT_SEAFILE_ADMIN_PASSWORD JWT_PRIVATE_KEY ONLYOFFICE_JWT_SECRET; do
+  printf -v "$key" '%s' "$(openssl rand -hex 24)"
+done
+# COMMON_BEGIN -- copied verbatim into generated common.sh and tested there.
+@@COMMON_SH_BODY@@
+# COMMON_END
+for key in @@IMAGE_KEYS@@; do
+  printf -v "$key" '%s' "$(resolve_image "${!key}" "$IMAGE_PREFIX")"
+done
+# Atomic file publication; do not leave a partial .env after failure.
+: > "$TARGET/.env.new"
+for key in "${ENV_KEYS[@]}"; do
+  printf '%s=%s\n' "$key" "${!key}" >> "$TARGET/.env.new"
+done
+ENV_INPUT="$TARGET/.env.new"
+load_env "$ENV_INPUT"
+mv "$ENV_INPUT" "$TARGET/.env"
+chmod 600 "$TARGET/.env"
+# Generate and syntax-check the complete helper set before publishing to deployment directory.
+STAGE="$(mktemp -d "$TARGET/.generated.XXXXXX")"
+TARGET="$STAGE"
+# Persist the same validated environment loader into runtime helpers.
+{ printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' 'fail() { echo "错误: $*" >&2; exit 2; }'; sed -n '/^# COMMON_BEGIN/,/^# COMMON_END/p' "$0"; } > "$TARGET/common.sh"
+cat > "$TARGET/Caddyfile" <<EOF
+{
+	servers {
+		trusted_proxies static ${CADDY_TRUSTED_PROXIES}
+		trusted_proxies_strict
+	}
+}
+
+${CADDY_SITE} {
+	header {
+		-Server
+		-Via
+		-X-Powered-By
+		-X-AspNet-Version
+		-X-AspNetMvc-Version
+		-X-Runtime
+		-X-Version
+		-X-Generator
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "same-origin"
+	}
+
+	handle /onlyofficeds/info/* {
+		respond 404
+	}
+
+	@seafdav path /seafdav /seafdav/*
+	handle @seafdav {
+		reverse_proxy seafile:8080 {
+			header_up X-Forwarded-Proto ${SEAFILE_SERVER_PROTOCOL}
+		}
+	}
+
+	handle_path /onlyofficeds/* {
+		reverse_proxy onlyoffice:80 {
+			header_up X-Forwarded-Host {http.request.hostport}/onlyofficeds
+			header_up X-Forwarded-Proto ${SEAFILE_SERVER_PROTOCOL}
+		}
+	}
+
+	handle /socket.io/* {
+		reverse_proxy seadoc:80
+	}
+
+	handle_path /sdoc-server/* {
+		reverse_proxy seadoc:80
+	}
+
+	handle_path /notification* {
+		reverse_proxy notification-server:8083
+	}
+
+	handle /thumbnail/ping {
+		rewrite * /ping
+		reverse_proxy thumbnail-server:80
+	}
+
+	handle /thumbnail/* {
+		reverse_proxy thumbnail-server:80
+	}
+
+	handle {
+		reverse_proxy seafile:80
+	}
+}
+EOF
+cat > "$TARGET/docker-compose.yml" <<'YAML'
+@@DOCKER_COMPOSE_BODY@@
+YAML
+if [[ "$EXTERNAL_REVERSE_PROXY" == 0 && "$SEAFILE_SERVER_PROTOCOL" == https ]]; then
+  # shellcheck disable=SC2016
+  awk '{
+    if ($0 == "      # HTTPS_CHALLENGE_PORT") {
+      print "      - target: 80"
+      print "        published: \"80\""
+      print "        host_ip: \"${CADDY_BIND_ADDRESS}\""
+      print "        protocol: tcp"
+    } else {
+      print
+    }
+  }' "$TARGET/docker-compose.yml" > "$TARGET/docker-compose.yml.new"
+  mv "$TARGET/docker-compose.yml.new" "$TARGET/docker-compose.yml"
+fi
+cat > "$TARGET/configure.py" <<'PY'
+@@CONFIGURE_PY_BODY@@
+PY
+cat > "$TARGET/compose.sh" <<'SH_HELPER'
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+# shellcheck source=/dev/null
+source ./common.sh
+load_env .env
+dc "$@"
+SH_HELPER
+cat > "$TARGET/deploy.sh" <<'SH_HELPER'
+@@DEPLOY_SH_BODY@@
+SH_HELPER
+cat > "$TARGET/verify.sh" <<'SH_HELPER'
+@@VERIFY_SH_BODY@@
+SH_HELPER
+cat > "$TARGET/verify.py" <<'PY'
+@@VERIFY_PY_BODY@@
+PY
+cat > "$TARGET/README.txt" <<EOF
+@@README_TITLE@@
+主地址: $SEAFILE_SERVER_PROTOCOL://$SEAFILE_SERVER_HOSTNAME
+WebDAV: $SEAFILE_SERVER_PROTOCOL://$SEAFILE_SERVER_HOSTNAME/seafdav/
+账号及随机初始密码: .env 的 INIT_SEAFILE_ADMIN_EMAIL / INIT_SEAFILE_ADMIN_PASSWORD（首次登录后建议修改初始密码）
+./deploy.sh 执行初始化；./verify.sh 业务验收；./compose.sh ps / logs 查看状态。
+PULL=1 ./deploy.sh 才主动刷新已有镜像；缺少镜像时 Compose 自动拉取。
+本脚本只初始化空目录，不包含旧版本识别、迁移或升级逻辑。
+请勿修改项目名/容器前缀后直接复用运行中的目录；@@README_MIX_WARNING@@
+全部持久化数据位于本目录 data/；不使用项目命名卷；Caddy 使用静态 Caddyfile，不挂载 Docker socket。
+浏览器与容器必须能访问主地址；内网 IP 次要入口不承诺完整协同/Office/登录行为。
+外部反代必须转发 Host、X-Forwarded-Proto 及 WebSocket，配置实际代理来源到可信代理列表。
+验收会创建并删除测试资料库和 Wiki，回收站可能保留测试记录。
+改过管理员密码后用 VERIFY_USERNAME/VERIFY_PASSWORD 或 VERIFY_TOKEN；
+WebDAV 另可指定 VERIFY_WEBDAV_USERNAME/VERIFY_WEBDAV_PASSWORD（应用密码）。
+详细说明、测试边界与反代示例见仓库 README.md / docs/。
+EOF
+chmod 700 "$TARGET/compose.sh" "$TARGET/deploy.sh" "$TARGET/verify.sh"
+for file in common.sh compose.sh deploy.sh verify.sh; do
+  bash -n "$TARGET/$file"
+done
+for file in Caddyfile docker-compose.yml common.sh configure.py verify.py verify.sh deploy.sh compose.sh README.txt; do
+  mv "$TARGET/$file" "$DEPLOY_TARGET/$file"
+done
+rmdir "$STAGE"
+STAGE=''
+TARGET="$DEPLOY_TARGET"
+echo "已生成 @@EDITION_UPPER@@ 部署文件: ${TARGET}；凭据见 .env（请勿提交 Git）。"
+# Release generator lock before the generated deployer acquires it.
+rmdir "$TARGET/.operation-lock"
+trap - EXIT
+if [[ "$GENERATE_ONLY" == 1 ]]; then
+  echo "仅生成完成。部署: $TARGET/deploy.sh"
+else
+  "$TARGET/deploy.sh"
+fi

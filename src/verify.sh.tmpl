@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+# shellcheck source=/dev/null
+source ./common.sh
+load_env .env
+dc exec -T -e VERIFY_USERNAME -e VERIFY_PASSWORD -e VERIFY_TOKEN -e VERIFY_TIMEOUT \
+  -e VERIFY_WEBDAV_USERNAME -e VERIFY_WEBDAV_PASSWORD seafile python3 - < verify.py
+PUBLIC_URL="$SEAFILE_SERVER_PROTOCOL://$SEAFILE_SERVER_HOSTNAME"
+[[ "$(curl --noproxy '*' --fail --silent --show-error --max-time 20 "$PUBLIC_URL/api2/ping/")" == *pong* ]] || fail '宿主机主地址验收失败'
+echo 'PASS 宿主机主地址访问'

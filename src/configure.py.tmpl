@@ -1,0 +1,67 @@
+"""Idempotent managed settings. Run inside the initialized @@EDITION_UPPER@@ container."""
+import ast
+import configparser
+import io
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+import time
+
+conf = Path(sys.argv[1] if len(sys.argv) > 1 else '/shared/seafile/conf')
+url = os.environ['SEAFILE_SERVER_PROTOCOL'] + '://' + os.environ['SEAFILE_SERVER_HOSTNAME']
+
+def save(path, content):
+    if path.exists() and path.read_text() == content:
+        return
+    stat = path.stat() if path.exists() else None
+    if stat:
+        shutil.copy2(path, str(path) + '.before-deploy-' + str(time.time_ns()))
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(content)
+        os.chmod(tmp, stat.st_mode & 0o777 if stat else 0o600)
+        if stat:
+            os.chown(tmp, stat.st_uid, stat.st_gid)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+@@CONFIGURE_EXTRA_BLOCK@@path = conf / 'seahub_settings.py'
+text = path.read_text()
+text = re.sub(r'\n# BEGIN @@CONFIGURE_MANAGED_TAG@@ MANAGED\n.*?# END @@CONFIGURE_MANAGED_TAG@@ MANAGED\n?', '\n', text, flags=re.S)
+settings = {
+    'SERVICE_URL': url,
+    'FILE_SERVER_ROOT': url + '/seafhttp',
+    'CSRF_TRUSTED_ORIGINS': [url],
+    'ENABLE_WIKI': True,
+    'ENABLE_SEADOC': True,
+    'SEADOC_SERVER_URL': url + '/sdoc-server',
+    'ENABLE_ONLYOFFICE': True,
+    'ONLYOFFICE_APIJS_URL': url + '/onlyofficeds/web-apps/apps/api/documents/api.js',
+    'ONLYOFFICE_JWT_SECRET': os.environ['ONLYOFFICE_JWT_SECRET'],
+    'ONLYOFFICE_FILE_EXTENSION': ('doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'odt', 'fodt', 'odp', 'fodp', 'ods', 'fods', 'pps', 'ppsx', 'csv'),
+    'ONLYOFFICE_EDIT_FILE_EXTENSION': ('docx', 'pptx', 'xlsx', 'csv'),
+    'ENABLE_METADATA_MANAGEMENT': True,
+    'METADATA_SERVER_URL': 'http://seafile-md-server:8084',
+    'ENABLE_VIDEO_THUMBNAIL': True,
+}
+text = text.rstrip() + '\n\n# BEGIN @@CONFIGURE_MANAGED_TAG@@ MANAGED\n' + ''.join(f'{k} = {v!r}\n' for k, v in settings.items()) + '# END @@CONFIGURE_MANAGED_TAG@@ MANAGED\n'
+ast.parse(text)
+save(path, text)
+path = conf / 'seafdav.conf'
+cfg = configparser.ConfigParser(interpolation=None)
+if path.exists():
+    cfg.read_string(path.read_text())
+if not cfg.has_section('WEBDAV'):
+    cfg.add_section('WEBDAV')
+for k, v in {'enabled': 'true', 'port': '8080', 'host': '0.0.0.0', 'debug': 'false', 'share_name': '/seafdav', 'workers': '5', 'timeout': '1200'}.items():
+    cfg.set('WEBDAV', k, v)
+buf = io.StringIO()
+cfg.write(buf)
+save(path, buf.getvalue())
+print('@@CONFIGURE_DONE_MSG@@')

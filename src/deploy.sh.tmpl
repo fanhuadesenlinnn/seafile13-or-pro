@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+# shellcheck source=/dev/null
+source ./common.sh
+load_env .env
+mkdir .operation-lock 2>/dev/null || fail '已有操作或遗留 .operation-lock'
+trap 'rmdir .operation-lock 2>/dev/null || true' EXIT
+trap 'echo "部署/验收失败。请运行 ./compose.sh ps 和 ./compose.sh logs；如需重新初始化，请先移除本项目容器，再自行清理部署目录。" >&2' ERR
+[[ ! -e ./data && ! -L ./data ]] || fail '仅支持首次初始化；data 已存在，请先移除本项目容器并自行清理部署目录后重试'
+
+# Preflight: fail fast before pulling large images or creating ./data.
+check_port_free() {
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    if ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\\])${port}$"; then
+      fail "宿主机端口 ${port} 已被占用；请更换 CADDY_HOST_PORT 或释放该端口"
+    fi
+  elif command -v lsof >/dev/null 2>&1; then
+    if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+      fail "宿主机端口 ${port} 已被占用；请更换 CADDY_HOST_PORT 或释放该端口"
+    fi
+  fi
+}
+
+check_filesystem_supported() {
+  local fstype=''
+  if command -v df >/dev/null 2>&1; then
+    fstype="$(df -T . 2>/dev/null | awk 'NR==2 {print $2}' || true)"
+  fi
+  case "$fstype" in
+    virtiofs|osxfs|fuse.osxfs|prl_fs|vboxsf)
+      fail "当前部署目录位于不兼容的共享文件系统 (${fstype})，无法保留 Office PostgreSQL 属主；请改用支持 Linux 权限的本地文件系统。" ;;
+  esac
+}
+
+check_filesystem_supported
+check_port_free "$CADDY_HOST_PORT"
+if [[ "$EXTERNAL_REVERSE_PROXY" == 0 && "$SEAFILE_SERVER_PROTOCOL" == https ]]; then
+  check_port_free 80
+fi
+
+command -v "$DOCKER_COMMAND" >/dev/null || fail '请安装并启动 Docker'
+command -v "${COMPOSE_CMD[0]}" >/dev/null || fail '找不到 Compose 命令'
+"$DOCKER_COMMAND" info >/dev/null
+# --wait and --wait-timeout require a recent Compose (v2.20+ recommended).
+dc version >/dev/null
+dc config --quiet
+command -v curl >/dev/null || fail '宿主机需要 curl'
+WAIT="${DEPLOY_TIMEOUT:-600}"
+[[ "$WAIT" =~ ^[1-9][0-9]*$ ]] || fail 'DEPLOY_TIMEOUT 必须为正整数'
+[[ "${PULL:-0}" == 0 || "${PULL:-0}" == 1 ]] || fail 'PULL 必须为 0/1'
+if [[ "${PULL:-0}" == 1 ]]; then dc pull; fi
+# Seed pristine image data before using bind mounts (empty mounts hide image files).
+# This initializes a NEW directory only. It never reads an existing Office container.
+office_image="$ONLYOFFICE_IMAGE"
+if ! "$DOCKER_COMMAND" image inspect "$office_image" >/dev/null 2>&1; then
+  "$DOCKER_COMMAND" pull "$office_image"
+fi
+office_image_id="$("$DOCKER_COMMAND" image inspect --format '{{.Id}}' "$office_image")"
+mkdir -p ./data/onlyoffice
+# --rm removes the temporary container and its image-declared anonymous volumes.
+# shellcheck disable=SC2016
+"$DOCKER_COMMAND" run --rm --network none --entrypoint sh \
+  -v "$PWD/data/onlyoffice:/seed-target" "$office_image_id" -c '
+    set -eu
+    seed() { mkdir -p "/seed-target/$1"; cp -a "$2/." "/seed-target/$1/"; }
+    seed data /var/www/onlyoffice/Data
+    seed logs /var/log/onlyoffice
+    seed lib /var/lib/onlyoffice
+    seed postgresql /var/lib/postgresql
+    seed rabbitmq /var/lib/rabbitmq
+    seed redis /var/lib/redis
+    seed fonts /usr/share/fonts/truetype/custom
+    find /seed-target/postgresql -name PG_VERSION | grep -q .
+    if [ "$(stat -c %u /seed-target/postgresql)" != "$(id -u postgres)" ]; then
+      echo "Office 数据目录无法保留 PostgreSQL 属主；请使用支持 Linux 权限的本地文件系统（不要使用 OrbStack 的 macOS 共享目录）。" >&2
+      exit 2
+    fi
+  '
+# DB account/schema and shared configuration must exist before extension startup.
+dc up -d --wait --wait-timeout "$WAIT" @@DEPLOY_PHASE1_SERVICES@@
+dc exec -T seafile python3 - < configure.py
+dc restart seafile
+dc up -d --wait --wait-timeout "$WAIT"
+./verify.sh

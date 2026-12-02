@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Seafile 13 Professional Edition. Bash 3.2+, OpenSSL, Docker Compose v2.20+.
 # One distributable script; no template downloads and no host Python dependency.
+# Generated from src/ by build.py -- do not edit directly.
 set -euo pipefail
 umask 077
 
@@ -32,15 +33,17 @@ CONTAINER_PREFIX="${CONTAINER_PREFIX:-seafile13pro}"
 TIME_ZONE="${TIME_ZONE:-Asia/Shanghai}"
 # 0=生成文件并部署；1=只生成文件，稍后手动执行部署目录中的 deploy.sh。
 GENERATE_ONLY="${GENERATE_ONLY:-0}"
+# SeaSearch 目标架构：留空自动检测（GENERATE_ONLY=1 用本机架构，否则用 Docker 服务端架构）；跨架构生成可填 amd64 或 arm64。
+SEASEARCH_ARCH="${SEASEARCH_ARCH:-}"
 
 # --- 反向代理细节：通常留默认值；使用外部反代时检查可信代理地址 ---
 # 容器内部入口端口：留空自动选择 80/443，与本机入口端口不同。
 CADDY_CONTAINER_PORT="${CADDY_CONTAINER_PORT:-}"
-# 本机监听地址：0.0.0.0 接受各网卡访问；仅同机反代可按需设为 127.0.0.1。
+# 本机监听地址：0.0.0.0 接受各网卡访问；仅同机反代可按需设为 127.0.0.1 或 ::1。
 CADDY_BIND_ADDRESS="${CADDY_BIND_ADDRESS:-0.0.0.0}"
 # 站点：留空按主地址生成；外部反代可填 http://域名, http://内网IP。
 CADDY_SITE="${CADDY_SITE:-}"
-# 可信代理：外部反代时填写 Caddy 实际看到的来源 IP/CIDR，多个用空格隔开。
+# 可信代理：外部反代时填写 Caddy 实际看到的来源 IP/CIDR（支持 IPv4/IPv6），多个用空格隔开。
 CADDY_TRUSTED_PROXIES="${CADDY_TRUSTED_PROXIES:-127.0.0.1/32}"
 
 # --- Docker 命令：普通 Docker 和懒猫微服通常可以自动识别 ---
@@ -48,27 +51,27 @@ CADDY_TRUSTED_PROXIES="${CADDY_TRUSTED_PROXIES:-127.0.0.1/32}"
 DOCKER_COMMAND="${DOCKER_COMMAND:-}"
 # 留空使用上面的命令 + compose；也可填写 pg-docker-compose 等独立命令。
 DOCKER_COMPOSE_COMMAND="${DOCKER_COMPOSE_COMMAND:-}"
-# 留空自动选择；自定义时必须指向同一 Docker 服务端的 socket。
-DOCKER_SOCKET="${DOCKER_SOCKET:-}"
 
 # --- 镜像版本：首次部署需要固定版本或 digest 时修改 ---
-SEAFILE_IMAGE="${SEAFILE_IMAGE:-seafileltd/seafile-pro-mc:13.0-latest}" # 专业版主服务
+SEAFILE_IMAGE="${SEAFILE_IMAGE:-seafileltd/seafile-pro-mc:13.0-latest}" # 专业版主服务（实测稳定版可锁定 13.0.28）
 SEAFILE_DB_IMAGE="${SEAFILE_DB_IMAGE:-mariadb:10.11}" # 数据库
 SEAFILE_REDIS_IMAGE="${SEAFILE_REDIS_IMAGE:-redis:7-alpine}" # 缓存与事件队列
-SEAFILE_CADDY_IMAGE="${SEAFILE_CADDY_IMAGE:-lucaslorentz/caddy-docker-proxy:2.12-alpine}" # 统一访问入口
+SEAFILE_CADDY_IMAGE="${SEAFILE_CADDY_IMAGE:-caddy:2-alpine}" # 统一访问入口（使用静态 Caddyfile，无需挂载 docker.sock）
 SEASEARCH_IMAGE="${SEASEARCH_IMAGE:-}" # 留空自动选架构；ARM 使用 nomkl 镜像
 SEADOC_IMAGE="${SEADOC_IMAGE:-seafileltd/sdoc-server:2.0-latest}" # 在线文档与 Wiki
-ONLYOFFICE_IMAGE="${ONLYOFFICE_IMAGE:-onlyoffice/documentserver:8.1.0.1}" # Office 预览与编辑
+ONLYOFFICE_IMAGE="${ONLYOFFICE_IMAGE:-onlyoffice/documentserver:8.1.0.1}" # Office 预览与编辑（已实测 8.1.0.1）
 MD_IMAGE="${MD_IMAGE:-seafileltd/seafile-md-server:13.0-latest}" # 文件扩展属性
 NOTIFICATION_SERVER_IMAGE="${NOTIFICATION_SERVER_IMAGE:-seafileltd/notification-server:13.0-latest}" # 实时通知
+THUMBNAIL_SERVER_IMAGE="${THUMBNAIL_SERVER_IMAGE:-seafileltd/thumbnail-server:13.0-latest}" # 独立缩略图服务
 
 # --- 功能限制：按资料库大小和服务器资源调整 ---
 MD_FILE_COUNT_LIMIT="${MD_FILE_COUNT_LIMIT:-100000}" # 单个资料库启用元数据管理的文件数上限
+THUMBNAIL_IMAGE_ORIGINAL_SIZE_LIMIT="${THUMBNAIL_IMAGE_ORIGINAL_SIZE_LIMIT:-256}" # 缩略图服务允许的原图大小上限，单位 MB
 # ==================== 配置区结束 ====================
 fail() { echo "错误: $*" >&2; exit 2; }
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
   cat <<'HELP'
-用法: bash init-seafile13pro-fixed-v2.sh [部署目录]
+用法: bash init-seafile13pro.sh [部署目录]
 仅初始化新部署，可设置配置区的同名环境变量；已有部署目录不会覆盖。
 GENERATE_ONLY=1 只生成配置，不访问 Docker daemon、不拉取镜像。
 PULL=1 显式拉取镜像；DEPLOY_TIMEOUT=600；VERIFY_TIMEOUT=300。
@@ -127,24 +130,6 @@ if [[ -z "$DOCKER_COMMAND" ]]; then
   if command -v pg-docker >/dev/null; then DOCKER_COMMAND=pg-docker; else DOCKER_COMMAND=docker; fi
 fi
 DOCKER_COMPOSE_COMMAND="${DOCKER_COMPOSE_COMMAND:-$DOCKER_COMMAND compose}"
-if [[ -z "$DOCKER_SOCKET" ]]; then
-  case "${DOCKER_COMMAND##*/}" in
-    pg-docker) DOCKER_SOCKET=/lzcsys/data/playground/docker.sock ;;
-    lzc-docker) fail '使用 lzc-docker 时请显式指定 DOCKER_SOCKET' ;;
-    *)
-      # Docker Desktop/OrbStack daemon-side socket differs from the host client socket.
-      if [[ "$(uname -s)" == Darwin ]]; then DOCKER_SOCKET=/var/run/docker.sock
-      else
-        endpoint="${DOCKER_HOST:-}"
-        if [[ -z "$endpoint" ]] && command -v "$DOCKER_COMMAND" >/dev/null; then
-          endpoint="$("$DOCKER_COMMAND" context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
-        fi
-        endpoint="${endpoint:-unix:///var/run/docker.sock}"
-        [[ "$endpoint" == unix:///* ]] || fail '远程 daemon 请显式指定服务端 DOCKER_SOCKET'
-        DOCKER_SOCKET="${endpoint#unix://}"
-      fi ;;
-  esac
-fi
 IMAGE_PREFIX="${IMAGE_PREFIX%/}"
 [[ -z "$IMAGE_PREFIX" ]] || IMAGE_PREFIX="$IMAGE_PREFIX/"
 COMPOSE_PROJECT_NAME="$(printf '%s' "$CONTAINER_PREFIX" | tr '[:upper:].' '[:lower:]_')"
@@ -153,61 +138,154 @@ INIT_SS_ADMIN_USER=seasearch-admin
 INIT_SS_ADMIN_PASSWORD="$(openssl rand -hex 24)"
 SEASEARCH_TOKEN="$(printf '%s' "$INIT_SS_ADMIN_USER:$INIT_SS_ADMIN_PASSWORD" | base64 | tr -d '\r\n')"
 if [[ -z "$SEASEARCH_IMAGE" ]]; then
-  arch="$(uname -m)"
-  if [[ "$GENERATE_ONLY" != 1 ]]; then
-    arch="$("$DOCKER_COMMAND" info --format '{{.Architecture}}')"
+  arch="$SEASEARCH_ARCH"
+  if [[ -z "$arch" ]]; then
+    if [[ "$GENERATE_ONLY" == 1 ]]; then
+      arch="$(uname -m)"
+    else
+      command -v "$DOCKER_COMMAND" >/dev/null || fail "找不到 Docker 命令: $DOCKER_COMMAND"
+      arch="$("$DOCKER_COMMAND" info --format '{{.Architecture}}' 2>/dev/null)" || fail '无法连接 Docker daemon 以检测服务端架构；请启动 Docker，或显式设置 SEASEARCH_ARCH / SEASEARCH_IMAGE'
+    fi
   fi
   case "$arch" in
     arm64|aarch64) SEASEARCH_IMAGE=seafileltd/seasearch-nomkl:1.0-latest ;;
-    *) SEASEARCH_IMAGE=seafileltd/seasearch:1.0-latest ;;
+    amd64|x86_64) SEASEARCH_IMAGE=seafileltd/seasearch:1.0-latest ;;
+    *) fail "不支持的 SeaSearch 架构: $arch（可设置 SEASEARCH_ARCH=amd64/arm64 或显式指定 SEASEARCH_IMAGE）" ;;
   esac
 fi
 for key in INIT_SEAFILE_MYSQL_ROOT_PASSWORD SEAFILE_MYSQL_DB_PASSWORD REDIS_PASSWORD INIT_SEAFILE_ADMIN_PASSWORD JWT_PRIVATE_KEY ONLYOFFICE_JWT_SECRET; do
   printf -v "$key" '%s' "$(openssl rand -hex 24)"
 done
-# Atomic file publication; do not leave a partial .env after failure.
-: > "$TARGET/.env.new"
-for key in DEPLOYMENT_KIND COMPOSE_PROJECT_NAME CONTAINER_PREFIX SEAFILE_SERVER_HOSTNAME SEAFILE_SERVER_PROTOCOL EXTERNAL_REVERSE_PROXY CADDY_HOST_PORT CADDY_CONTAINER_PORT CADDY_BIND_ADDRESS CADDY_SITE CADDY_TRUSTED_PROXIES TIME_ZONE INIT_SEAFILE_ADMIN_EMAIL INIT_SEAFILE_ADMIN_PASSWORD INIT_SEAFILE_MYSQL_ROOT_PASSWORD SEAFILE_MYSQL_DB_PASSWORD REDIS_PASSWORD JWT_PRIVATE_KEY ONLYOFFICE_JWT_SECRET IMAGE_PREFIX DOCKER_COMMAND DOCKER_COMPOSE_COMMAND DOCKER_SOCKET SEAFILE_IMAGE SEAFILE_DB_IMAGE SEAFILE_REDIS_IMAGE SEAFILE_CADDY_IMAGE SEADOC_IMAGE ONLYOFFICE_IMAGE MD_IMAGE NOTIFICATION_SERVER_IMAGE MD_FILE_COUNT_LIMIT SEASEARCH_IMAGE INIT_SS_ADMIN_USER INIT_SS_ADMIN_PASSWORD SEASEARCH_TOKEN; do
-  printf '%s=%s\n' "$key" "${!key}" >> "$TARGET/.env.new"
-done
-ENV_INPUT="$TARGET/.env.new"
 # COMMON_BEGIN -- copied verbatim into generated common.sh and tested there.
+ENV_KEYS=(DEPLOYMENT_KIND COMPOSE_PROJECT_NAME CONTAINER_PREFIX SEAFILE_SERVER_HOSTNAME SEAFILE_SERVER_PROTOCOL EXTERNAL_REVERSE_PROXY CADDY_HOST_PORT CADDY_CONTAINER_PORT CADDY_BIND_ADDRESS CADDY_SITE CADDY_TRUSTED_PROXIES TIME_ZONE INIT_SEAFILE_ADMIN_EMAIL INIT_SEAFILE_ADMIN_PASSWORD INIT_SEAFILE_MYSQL_ROOT_PASSWORD SEAFILE_MYSQL_DB_PASSWORD REDIS_PASSWORD JWT_PRIVATE_KEY ONLYOFFICE_JWT_SECRET IMAGE_PREFIX DOCKER_COMMAND DOCKER_COMPOSE_COMMAND SEAFILE_IMAGE SEAFILE_DB_IMAGE SEAFILE_REDIS_IMAGE SEAFILE_CADDY_IMAGE SEADOC_IMAGE ONLYOFFICE_IMAGE MD_IMAGE NOTIFICATION_SERVER_IMAGE THUMBNAIL_SERVER_IMAGE MD_FILE_COUNT_LIMIT THUMBNAIL_IMAGE_ORIGINAL_SIZE_LIMIT SEASEARCH_IMAGE INIT_SS_ADMIN_USER INIT_SS_ADMIN_PASSWORD SEASEARCH_TOKEN)
+
+is_valid_port() {
+  [[ "$1" =~ ^[1-9][0-9]{0,4}$ && "$1" -le 65535 ]]
+}
+
+is_valid_ipv4() {
+  local ip="$1"
+  [[ "$ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || return 1
+  local IFS=. a b c d oct
+  read -r a b c d <<< "$ip"
+  for oct in "$a" "$b" "$c" "$d"; do
+    [[ ${#oct} -gt 1 && "$oct" == 0* ]] && return 1
+    (( 10#$oct <= 255 )) || return 1
+  done
+}
+
+is_valid_ipv6() {
+  local ip="$1"
+  [[ "$ip" == *:* && "$ip" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
+  [[ "$ip" != *:::* ]] || return 1
+  if [[ "$ip" == :* && "$ip" != ::* ]]; then return 1; fi
+  if [[ "$ip" == *: && "$ip" != *:: ]]; then return 1; fi
+  local has_compress=0
+  if [[ "$ip" == *::* ]]; then
+    has_compress=1
+    local rest="${ip#*::}"
+    [[ "$rest" != *::* ]] || return 1
+  fi
+  local normalized="${ip//::/:}"
+  normalized="${normalized#:}"
+  normalized="${normalized%:}"
+  local count=0 group
+  if [[ -n "$normalized" ]]; then
+    local IFS=:
+    local groups=()
+    read -r -a groups <<< "$normalized"
+    for group in "${groups[@]}"; do
+      [[ ${#group} -ge 1 && ${#group} -le 4 ]] || return 1
+      count=$((count + 1))
+    done
+  fi
+  if [[ "$has_compress" == 1 ]]; then
+    (( count <= 7 ))
+  else
+    (( count == 8 ))
+  fi
+}
+
+is_valid_cidr() {
+  local entry="$1" ip prefix
+  if [[ "$entry" == */* ]]; then
+    ip="${entry%/*}"
+    prefix="${entry#*/}"
+    [[ "$prefix" =~ ^[0-9]{1,3}$ ]] || return 1
+    [[ ${#prefix} -gt 1 && "$prefix" == 0* ]] && return 1
+    if is_valid_ipv4 "$ip"; then
+      (( 10#$prefix <= 32 ))
+    elif is_valid_ipv6 "$ip"; then
+      (( 10#$prefix <= 128 ))
+    else
+      return 1
+    fi
+  else
+    is_valid_ipv4 "$entry" || is_valid_ipv6 "$entry"
+  fi
+}
+
+resolve_image() {
+  local img="$1" prefix="$2"
+  if [[ -z "$prefix" ]]; then
+    printf '%s' "$img"
+    return
+  fi
+  local first="${img%%/*}"
+  # Keep images that already specify an explicit registry (contains '.', ':', or 'localhost').
+  if [[ "$img" == */* && ( "$first" == *.* || "$first" == *:* || "$first" == localhost ) ]]; then
+    printf '%s' "$img"
+    return
+  fi
+  # Official Docker Hub single-segment images need 'library/' for many proxy registries.
+  if [[ "$img" != */* ]]; then
+    printf '%s' "${prefix}library/${img}"
+  else
+    printf '%s' "${prefix}${img}"
+  fi
+}
+
 load_env() {
-  local file="$1" line key val seen=' '
+  local file="$1" line key val seen=' ' k allowed
   [[ -f "$file" && ! -L "$file" ]] || fail '配置文件不存在或为符号链接'
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     [[ -z "$line" || "$line" == \#* ]] && continue
     [[ "$line" == *=* ]] || fail '配置必须为 KEY=value 格式'
     key="${line%%=*}"; val="${line#*=}"
-    case "$key" in
-      DEPLOYMENT_KIND|COMPOSE_PROJECT_NAME|CONTAINER_PREFIX|SEAFILE_SERVER_HOSTNAME|SEAFILE_SERVER_PROTOCOL|EXTERNAL_REVERSE_PROXY|CADDY_HOST_PORT|CADDY_CONTAINER_PORT|CADDY_BIND_ADDRESS|CADDY_SITE|CADDY_TRUSTED_PROXIES|TIME_ZONE|INIT_SEAFILE_ADMIN_EMAIL|INIT_SEAFILE_ADMIN_PASSWORD|INIT_SEAFILE_MYSQL_ROOT_PASSWORD|SEAFILE_MYSQL_DB_PASSWORD|REDIS_PASSWORD|JWT_PRIVATE_KEY|ONLYOFFICE_JWT_SECRET|IMAGE_PREFIX|DOCKER_COMMAND|DOCKER_COMPOSE_COMMAND|DOCKER_SOCKET|SEAFILE_IMAGE|SEAFILE_DB_IMAGE|SEAFILE_REDIS_IMAGE|SEAFILE_CADDY_IMAGE|SEADOC_IMAGE|ONLYOFFICE_IMAGE|MD_IMAGE|NOTIFICATION_SERVER_IMAGE|MD_FILE_COUNT_LIMIT|SEASEARCH_IMAGE|INIT_SS_ADMIN_USER|INIT_SS_ADMIN_PASSWORD|SEASEARCH_TOKEN) ;;
-      *) fail "未知配置键: $key" ;;
-    esac
+    allowed=0
+    for k in "${ENV_KEYS[@]}"; do
+      if [[ "$k" == "$key" ]]; then allowed=1; break; fi
+    done
+    [[ "$allowed" == 1 ]] || fail "未知配置键: $key"
     [[ "$seen" != *" $key "* ]] || fail "重复配置键: $key"
     seen="$seen$key "
     # No shell execution, Compose interpolation or quote ambiguities in stored values.
     [[ "$val" =~ ^[A-Za-z0-9_./:@,+=\ -]*$ ]] || fail "配置 $key 含不支持字符；使用未加引号的纯文本值"
     export "$key=$val"
   done < "$file"
-  for key in DEPLOYMENT_KIND COMPOSE_PROJECT_NAME CONTAINER_PREFIX SEAFILE_SERVER_HOSTNAME SEAFILE_SERVER_PROTOCOL EXTERNAL_REVERSE_PROXY CADDY_HOST_PORT CADDY_CONTAINER_PORT CADDY_BIND_ADDRESS CADDY_SITE CADDY_TRUSTED_PROXIES TIME_ZONE INIT_SEAFILE_ADMIN_EMAIL INIT_SEAFILE_ADMIN_PASSWORD INIT_SEAFILE_MYSQL_ROOT_PASSWORD SEAFILE_MYSQL_DB_PASSWORD REDIS_PASSWORD JWT_PRIVATE_KEY ONLYOFFICE_JWT_SECRET IMAGE_PREFIX DOCKER_COMMAND DOCKER_COMPOSE_COMMAND DOCKER_SOCKET SEAFILE_IMAGE SEAFILE_DB_IMAGE SEAFILE_REDIS_IMAGE SEAFILE_CADDY_IMAGE SEADOC_IMAGE ONLYOFFICE_IMAGE MD_IMAGE NOTIFICATION_SERVER_IMAGE MD_FILE_COUNT_LIMIT SEASEARCH_IMAGE INIT_SS_ADMIN_USER INIT_SS_ADMIN_PASSWORD SEASEARCH_TOKEN; do
+  for key in "${ENV_KEYS[@]}"; do
     [[ "$seen" == *" $key "* ]] || fail ".env 缺少 $key"
     [[ "$key" == IMAGE_PREFIX || -n "${!key}" ]] || fail ".env 中 $key 不能为空"
   done
   [[ "$DEPLOYMENT_KIND" == seafile13-pro-v1 ]] || fail '不是本脚本的 Pro 部署；禁止覆盖 CE/未知数据'
-  [[ "$COMPOSE_PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ && "$CONTAINER_PREFIX" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || fail '项目名或容器前缀格式错误'
   [[ "$SEAFILE_IMAGE" == *seafile-pro-mc* ]] || fail 'Pro 部署必须使用 seafile-pro-mc 镜像'
+  [[ "$(printf '%s' "$INIT_SS_ADMIN_USER:$INIT_SS_ADMIN_PASSWORD" | base64 | tr -d '\r\n')" == "$SEASEARCH_TOKEN" ]] || fail 'SeaSearch token 与账户密码不一致'
+  [[ "$COMPOSE_PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ && "$CONTAINER_PREFIX" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || fail '项目名或容器前缀格式错误'
   [[ "$DOCKER_COMMAND" =~ ^[A-Za-z0-9_./-]+$ && "$DOCKER_COMPOSE_COMMAND" =~ ^[A-Za-z0-9_./\ -]+$ ]] || fail 'Docker 命令只能是可执行文件及普通参数'
-  [[ "$DOCKER_SOCKET" =~ ^/[A-Za-z0-9_./-]+$ ]] || fail 'DOCKER_SOCKET 必须是绝对路径'
-  [[ "$CADDY_BIND_ADDRESS" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '绑定地址必须是 IPv4'
+  is_valid_ipv4 "$CADDY_BIND_ADDRESS" || is_valid_ipv6 "$CADDY_BIND_ADDRESS" || fail '绑定地址必须是合法 IPv4 或 IPv6'
   [[ "$SEAFILE_SERVER_PROTOCOL" == http || "$SEAFILE_SERVER_PROTOCOL" == https ]] || fail '协议必须为 http/https'
   [[ "$EXTERNAL_REVERSE_PROXY" == 0 || "$EXTERNAL_REVERSE_PROXY" == 1 ]] || fail 'EXTERNAL_REVERSE_PROXY 必须为 0/1'
   [[ "$SEAFILE_SERVER_HOSTNAME" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*(:[1-9][0-9]{0,4})?$ ]] || fail '无效主机名'
+  if [[ "$SEAFILE_SERVER_HOSTNAME" == *:* ]]; then
+    is_valid_port "${SEAFILE_SERVER_HOSTNAME##*:}" || fail '主机名中的端口无效'
+  fi
   for key in CADDY_HOST_PORT CADDY_CONTAINER_PORT; do
-    [[ "${!key}" =~ ^[1-9][0-9]{0,4}$ && "${!key}" -le 65535 ]] || fail "无效端口 $key"
+    is_valid_port "${!key}" || fail "无效端口 $key"
   done
-  [[ "$MD_FILE_COUNT_LIMIT" =~ ^[1-9][0-9]*$ ]] || fail "无效 MD_FILE_COUNT_LIMIT"
-  [[ "$(printf '%s' "$INIT_SS_ADMIN_USER:$INIT_SS_ADMIN_PASSWORD" | base64 | tr -d '\r\n')" == "$SEASEARCH_TOKEN" ]] || fail 'SeaSearch token 与账户密码不一致'
+  for key in MD_FILE_COUNT_LIMIT THUMBNAIL_IMAGE_ORIGINAL_SIZE_LIMIT; do
+    [[ "${!key}" =~ ^[1-9][0-9]*$ ]] || fail "无效正整数 $key"
+  done
   [[ ${#JWT_PRIVATE_KEY} -ge 32 && ${#ONLYOFFICE_JWT_SECRET} -ge 32 ]] || fail 'JWT 密钥长度至少 32'
   [[ -z "$IMAGE_PREFIX" || "$IMAGE_PREFIX" =~ ^[A-Za-z0-9][A-Za-z0-9.:-]*/$ ]] || fail '镜像代理格式为 registry[:port]/'
   local host="${SEAFILE_SERVER_HOSTNAME%%:*}" expected site
@@ -230,7 +308,7 @@ load_env() {
     [[ ", ${CADDY_SITE}, " == *", http://$host, "* ]] || fail 'CADDY_SITE 必须包含主地址对应的 http://主机'
   fi
   for site in $CADDY_TRUSTED_PROXIES; do
-    [[ "$site" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?$ ]] || fail '可信代理请使用 IPv4/CIDR'
+    is_valid_cidr "$site" || fail '可信代理请使用合法 IPv4/IPv6 或 CIDR'
   done
   # Drop ambient Compose options; every managed setting now comes from .env.
   unset COMPOSE_FILE COMPOSE_PATH_SEPARATOR COMPOSE_PROFILES
@@ -238,22 +316,104 @@ load_env() {
 }
 dc() { "${COMPOSE_CMD[@]}" --env-file .env -f docker-compose.yml -p "$COMPOSE_PROJECT_NAME" "$@"; }
 # COMMON_END
+for key in SEAFILE_IMAGE SEAFILE_DB_IMAGE SEAFILE_REDIS_IMAGE SEAFILE_CADDY_IMAGE SEADOC_IMAGE ONLYOFFICE_IMAGE MD_IMAGE NOTIFICATION_SERVER_IMAGE THUMBNAIL_SERVER_IMAGE SEASEARCH_IMAGE; do
+  printf -v "$key" '%s' "$(resolve_image "${!key}" "$IMAGE_PREFIX")"
+done
+# Atomic file publication; do not leave a partial .env after failure.
+: > "$TARGET/.env.new"
+for key in "${ENV_KEYS[@]}"; do
+  printf '%s=%s\n' "$key" "${!key}" >> "$TARGET/.env.new"
+done
+ENV_INPUT="$TARGET/.env.new"
 load_env "$ENV_INPUT"
 mv "$ENV_INPUT" "$TARGET/.env"
 chmod 600 "$TARGET/.env"
-# Generate and syntax-check the complete helper set before replacing managed files.
+# Generate and syntax-check the complete helper set before publishing to deployment directory.
 STAGE="$(mktemp -d "$TARGET/.generated.XXXXXX")"
 TARGET="$STAGE"
 # Persist the same validated environment loader into runtime helpers.
 { printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' 'fail() { echo "错误: $*" >&2; exit 2; }'; sed -n '/^# COMMON_BEGIN/,/^# COMMON_END/p' "$0"; } > "$TARGET/common.sh"
+cat > "$TARGET/Caddyfile" <<EOF
+{
+	servers {
+		trusted_proxies static ${CADDY_TRUSTED_PROXIES}
+		trusted_proxies_strict
+	}
+}
+
+${CADDY_SITE} {
+	header {
+		-Server
+		-Via
+		-X-Powered-By
+		-X-AspNet-Version
+		-X-AspNetMvc-Version
+		-X-Runtime
+		-X-Version
+		-X-Generator
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "same-origin"
+	}
+
+	handle /onlyofficeds/info/* {
+		respond 404
+	}
+
+	@seafdav path /seafdav /seafdav/*
+	handle @seafdav {
+		reverse_proxy seafile:8080 {
+			header_up X-Forwarded-Proto ${SEAFILE_SERVER_PROTOCOL}
+		}
+	}
+
+	handle_path /onlyofficeds/* {
+		reverse_proxy onlyoffice:80 {
+			header_up X-Forwarded-Host {http.request.hostport}/onlyofficeds
+			header_up X-Forwarded-Proto ${SEAFILE_SERVER_PROTOCOL}
+		}
+	}
+
+	handle /socket.io/* {
+		reverse_proxy seadoc:80
+	}
+
+	handle_path /sdoc-server/* {
+		reverse_proxy seadoc:80
+	}
+
+	handle_path /notification* {
+		reverse_proxy notification-server:8083
+	}
+
+	handle /thumbnail/ping {
+		rewrite * /ping
+		reverse_proxy thumbnail-server:80
+	}
+
+	handle /thumbnail/* {
+		reverse_proxy thumbnail-server:80
+	}
+
+	handle {
+		reverse_proxy seafile:80
+	}
+}
+EOF
 cat > "$TARGET/docker-compose.yml" <<'YAML'
 name: ${COMPOSE_PROJECT_NAME:-seafile13pro}
 
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   db:
-    image: ${IMAGE_PREFIX}${SEAFILE_DB_IMAGE:-mariadb:10.11}
+    image: ${SEAFILE_DB_IMAGE}
     container_name: ${CONTAINER_PREFIX}-db
     restart: unless-stopped
+    logging: *default-logging
     command: --lower-case-table-names=1
     environment:
       MYSQL_ROOT_PASSWORD: ${INIT_SEAFILE_MYSQL_ROOT_PASSWORD}
@@ -278,29 +438,31 @@ services:
       retries: 10
 
   redis:
+    image: ${SEAFILE_REDIS_IMAGE}
+    container_name: ${CONTAINER_PREFIX}-redis
+    restart: unless-stopped
+    logging: *default-logging
     volumes:
       - ./data/redis:/data
-    image: ${IMAGE_PREFIX}${SEAFILE_REDIS_IMAGE:-redis:7-alpine}
-    container_name: ${CONTAINER_PREFIX}-redis
-    healthcheck:
-      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -qx PONG']
-      interval: 5s
-      timeout: 3s
-      retries: 30
-    restart: unless-stopped
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD}
     command:
       - /bin/sh
       - -c
       - exec redis-server --requirepass "$$REDIS_PASSWORD" --appendonly yes
+    healthcheck:
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -qx PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 30
     networks:
       - seafile-net
 
   seasearch:
-    image: ${IMAGE_PREFIX}${SEASEARCH_IMAGE}
+    image: ${SEASEARCH_IMAGE}
     container_name: ${CONTAINER_PREFIX}-seasearch
     restart: unless-stopped
+    logging: *default-logging
     volumes:
       - ./data/seasearch:/opt/seasearch/data
     environment:
@@ -314,9 +476,10 @@ services:
       - seafile-net
 
   seafile:
-    image: ${IMAGE_PREFIX}${SEAFILE_IMAGE:-seafileltd/seafile-pro-mc:13.0-latest}
+    image: ${SEAFILE_IMAGE}
     container_name: ${CONTAINER_PREFIX}-seafile
     restart: unless-stopped
+    logging: *default-logging
     volumes:
       - ./data/seafile:/shared
     environment:
@@ -349,12 +512,6 @@ services:
       INNER_NOTIFICATION_SERVER_URL: http://notification-server:8083
       ENABLE_SEAFILE_AI: "false"
       ENABLE_FACE_RECOGNITION: "false"
-    labels:
-      caddy: "${CADDY_SITE}"
-      caddy.reverse_proxy: "{{upstreams 80}}"
-      caddy.4_handle: "/seafdav/*"
-      caddy.4_handle.0_reverse_proxy: "{{upstreams 8080}}"
-      caddy.4_handle.0_reverse_proxy.header_up: "X-Forwarded-Proto ${SEAFILE_SERVER_PROTOCOL}"
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:80 || exit 1"]
       interval: 30s
@@ -370,8 +527,10 @@ services:
       - seafile-net
 
   onlyoffice:
-    image: ${IMAGE_PREFIX}${ONLYOFFICE_IMAGE:-onlyoffice/documentserver:8.1.0.1}
+    image: ${ONLYOFFICE_IMAGE}
     container_name: ${CONTAINER_PREFIX}-onlyoffice
+    restart: unless-stopped
+    logging: *default-logging
     volumes:
       - ./data/onlyoffice/data:/var/www/onlyoffice/Data
       - ./data/onlyoffice/logs:/var/log/onlyoffice
@@ -380,30 +539,24 @@ services:
       - ./data/onlyoffice/rabbitmq:/var/lib/rabbitmq
       - ./data/onlyoffice/redis:/var/lib/redis
       - ./data/onlyoffice/fonts:/usr/share/fonts/truetype/custom
-    restart: unless-stopped
+    environment:
+      JWT_ENABLED: "true"
+      JWT_SECRET: ${ONLYOFFICE_JWT_SECRET}
+      ALLOW_PRIVATE_IP_ADDRESS: "true"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost/healthcheck | grep -qx true"]
       start_period: 120s
       interval: 10s
       timeout: 5s
       retries: 30
-    environment:
-      JWT_ENABLED: "true"
-      JWT_SECRET: ${ONLYOFFICE_JWT_SECRET}
-      ALLOW_PRIVATE_IP_ADDRESS: "true"
-    labels:
-      caddy: "${CADDY_SITE}"
-      caddy.handle_path: "/onlyofficeds/*"
-      caddy.handle_path.0_reverse_proxy: "{{upstreams 80}}"
-      caddy.handle_path.0_reverse_proxy.header_up_1: "X-Forwarded-Host {http.request.hostport}/onlyofficeds"
-      caddy.handle_path.0_reverse_proxy.header_up_2: "X-Forwarded-Proto ${SEAFILE_SERVER_PROTOCOL}"
     networks:
       - seafile-net
 
   seadoc:
-    image: ${IMAGE_PREFIX}${SEADOC_IMAGE:-seafileltd/sdoc-server:2.0-latest}
+    image: ${SEADOC_IMAGE}
     container_name: ${CONTAINER_PREFIX}-seadoc
     restart: unless-stopped
+    logging: *default-logging
     volumes:
       - ./data/seadoc:/shared
     environment:
@@ -415,14 +568,6 @@ services:
       TIME_ZONE: ${TIME_ZONE:-Asia/Shanghai}
       JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY}
       SEAHUB_SERVICE_URL: http://seafile
-    labels:
-      caddy: "${CADDY_SITE}"
-      caddy.1_handle_path: "/socket.io/*"
-      caddy.1_handle_path.0_rewrite: "* /socket.io{uri}"
-      caddy.1_handle_path.1_reverse_proxy: "{{upstreams 80}}"
-      caddy.2_handle_path: "/sdoc-server/*"
-      caddy.2_handle_path.0_rewrite: "* {uri}"
-      caddy.2_handle_path.1_reverse_proxy: "{{upstreams 80}}"
     depends_on:
       db:
         condition: service_healthy
@@ -430,83 +575,79 @@ services:
       - seafile-net
 
   caddy:
-    image: ${IMAGE_PREFIX}${SEAFILE_CADDY_IMAGE:-lucaslorentz/caddy-docker-proxy:2.12-alpine}
+    image: ${SEAFILE_CADDY_IMAGE}
     container_name: ${CONTAINER_PREFIX}-caddy
     restart: unless-stopped
+    logging: *default-logging
     ports:
-      - "${CADDY_BIND_ADDRESS}:${CADDY_HOST_PORT}:${CADDY_CONTAINER_PORT}"
+      - target: ${CADDY_CONTAINER_PORT}
+        published: "${CADDY_HOST_PORT}"
+        host_ip: "${CADDY_BIND_ADDRESS}"
+        protocol: tcp
       # HTTPS_CHALLENGE_PORT
-    environment:
-      CADDY_DOCKER_LABEL_PREFIX: seafile-${COMPOSE_PROJECT_NAME}
-      CADDY_INGRESS_NETWORKS: ${COMPOSE_PROJECT_NAME:-seafile13pro}_seafile-net
-    labels:
-      caddy: ""
-      caddy.servers.trusted_proxies: "static ${CADDY_TRUSTED_PROXIES:-127.0.0.1/32}"
-      caddy.servers.trusted_proxies_strict: ""
     volumes:
-      - ${DOCKER_SOCKET:?Docker socket is required}:/var/run/docker.sock:ro
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./data/caddy:/data
       - ./data/caddy-config:/config
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:2019/config/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
     networks:
       - seafile-net
 
-
   seafile-md-server:
-    image: ${IMAGE_PREFIX}${MD_IMAGE:-seafileltd/seafile-md-server:13.0-latest}
+    image: ${MD_IMAGE}
     container_name: ${CONTAINER_PREFIX}-seafile-md-server
     restart: unless-stopped
+    logging: *default-logging
     volumes:
       - ./data/seafile:/shared
     environment:
-      - JWT_PRIVATE_KEY=${JWT_PRIVATE_KEY:?Variable is not set or empty}
-      - SEAFILE_MYSQL_DB_HOST=db
-      - SEAFILE_MYSQL_DB_PORT=3306
-      - SEAFILE_MYSQL_DB_USER=seafile
-      - SEAFILE_MYSQL_DB_PASSWORD=${SEAFILE_MYSQL_DB_PASSWORD:?Variable is not set or empty}
-      - SEAFILE_MYSQL_DB_SEAFILE_DB_NAME=seafile_db
-      - SEAFILE_LOG_TO_STDOUT=false
-      - MD_PORT=8084
-      - MD_LOG_LEVEL=info
-      - MD_MAX_CACHE_SIZE=1GB
-      - MD_CHECK_UPDATE_INTERVAL=30m
-      - MD_FILE_COUNT_LIMIT=${MD_FILE_COUNT_LIMIT:-100000}
-      - MD_STORAGE_TYPE=disk
-      - CACHE_PROVIDER=redis
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:?Variable is not set or empty}
+      SEAFILE_MYSQL_DB_HOST: db
+      SEAFILE_MYSQL_DB_PORT: "3306"
+      SEAFILE_MYSQL_DB_USER: seafile
+      SEAFILE_MYSQL_DB_PASSWORD: ${SEAFILE_MYSQL_DB_PASSWORD:?Variable is not set or empty}
+      SEAFILE_MYSQL_DB_SEAFILE_DB_NAME: seafile_db
+      SEAFILE_LOG_TO_STDOUT: "false"
+      MD_PORT: "8084"
+      MD_LOG_LEVEL: info
+      MD_MAX_CACHE_SIZE: 1GB
+      MD_CHECK_UPDATE_INTERVAL: 30m
+      MD_FILE_COUNT_LIMIT: ${MD_FILE_COUNT_LIMIT:-100000}
+      MD_STORAGE_TYPE: disk
+      CACHE_PROVIDER: redis
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Variable is not set or empty}
     depends_on:
       db:
         condition: service_healthy
       seafile:
         condition: service_healthy
-
     networks:
       - seafile-net
 
-
-
   notification-server:
-    image: ${IMAGE_PREFIX}${NOTIFICATION_SERVER_IMAGE:-seafileltd/notification-server:13.0-latest}
+    image: ${NOTIFICATION_SERVER_IMAGE}
     container_name: ${CONTAINER_PREFIX}-notification-server
-    restart: always
+    restart: unless-stopped
+    logging: *default-logging
     volumes:
       - ./data/seafile/seafile/logs:/shared/seafile/logs
     environment:
-      - SEAFILE_MYSQL_DB_HOST=db
-      - SEAFILE_MYSQL_DB_PORT=3306
-      - SEAFILE_MYSQL_DB_USER=seafile
-      - SEAFILE_MYSQL_DB_PASSWORD=${SEAFILE_MYSQL_DB_PASSWORD:?Variable is not set or empty}
-      - SEAFILE_MYSQL_DB_CCNET_DB_NAME=ccnet_db
-      - SEAFILE_MYSQL_DB_SEAFILE_DB_NAME=seafile_db
-      - JWT_PRIVATE_KEY=${JWT_PRIVATE_KEY:?Variable is not set or empty}
-      - SEAFILE_LOG_TO_STDOUT=false
-      - NOTIFICATION_SERVER_LOG_LEVEL=info
-    labels:
-      caddy: "${CADDY_SITE}"
-      caddy.3_handle_path: "/notification*"
-      caddy.3_handle_path.0_rewrite: "* {uri}"
-      caddy.3_handle_path.1_reverse_proxy: "{{upstreams 8083}}"
+      SEAFILE_MYSQL_DB_HOST: db
+      SEAFILE_MYSQL_DB_PORT: "3306"
+      SEAFILE_MYSQL_DB_USER: seafile
+      SEAFILE_MYSQL_DB_PASSWORD: ${SEAFILE_MYSQL_DB_PASSWORD:?Variable is not set or empty}
+      SEAFILE_MYSQL_DB_CCNET_DB_NAME: ccnet_db
+      SEAFILE_MYSQL_DB_SEAFILE_DB_NAME: seafile_db
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:?Variable is not set or empty}
+      SEAFILE_LOG_TO_STDOUT: "false"
+      NOTIFICATION_SERVER_LOG_LEVEL: info
     depends_on:
       db:
         condition: service_healthy
@@ -515,20 +656,50 @@ services:
     networks:
       - seafile-net
 
+  thumbnail-server:
+    image: ${THUMBNAIL_SERVER_IMAGE}
+    container_name: ${CONTAINER_PREFIX}-thumbnail-server
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - ./data/seafile:/shared
+    environment:
+      TIME_ZONE: ${TIME_ZONE}
+      SEAFILE_MYSQL_DB_HOST: db
+      SEAFILE_MYSQL_DB_PORT: "3306"
+      SEAFILE_MYSQL_DB_USER: seafile
+      SEAFILE_MYSQL_DB_PASSWORD: ${SEAFILE_MYSQL_DB_PASSWORD}
+      SEAFILE_MYSQL_DB_CCNET_DB_NAME: ccnet_db
+      SEAFILE_MYSQL_DB_SEAFILE_DB_NAME: seafile_db
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY}
+      INNER_SEAHUB_SERVICE_URL: http://seafile
+      THUMBNAIL_IMAGE_ORIGINAL_SIZE_LIMIT: ${THUMBNAIL_IMAGE_ORIGINAL_SIZE_LIMIT}
+      SEAF_SERVER_STORAGE_TYPE: disk
+      NON_ROOT: "false"
+    depends_on:
+      db:
+        condition: service_healthy
+      seafile:
+        condition: service_healthy
+    networks:
+      - seafile-net
 
 networks:
   seafile-net:
     name: ${COMPOSE_PROJECT_NAME:-seafile13pro}_seafile-net
-
 YAML
-# Docker label keys do not support Compose interpolation. Render a project-specific
-# namespace so concurrent Caddy instances never merge each other's routes.
-awk -v prefix="seafile-$COMPOSE_PROJECT_NAME" '{sub(/^      caddy/, "      " prefix); print}' \
-  "$TARGET/docker-compose.yml" > "$TARGET/docker-compose.yml.new"
-mv "$TARGET/docker-compose.yml.new" "$TARGET/docker-compose.yml"
 if [[ "$EXTERNAL_REVERSE_PROXY" == 0 && "$SEAFILE_SERVER_PROTOCOL" == https ]]; then
   # shellcheck disable=SC2016
-  sed 's|      # HTTPS_CHALLENGE_PORT|      - "${CADDY_BIND_ADDRESS}:80:80"|' "$TARGET/docker-compose.yml" > "$TARGET/docker-compose.yml.new"
+  awk '{
+    if ($0 == "      # HTTPS_CHALLENGE_PORT") {
+      print "      - target: 80"
+      print "        published: \"80\""
+      print "        host_ip: \"${CADDY_BIND_ADDRESS}\""
+      print "        protocol: tcp"
+    } else {
+      print
+    }
+  }' "$TARGET/docker-compose.yml" > "$TARGET/docker-compose.yml.new"
   mv "$TARGET/docker-compose.yml.new" "$TARGET/docker-compose.yml"
 fi
 cat > "$TARGET/configure.py" <<'PY'
@@ -574,9 +745,12 @@ for section, values in {
                   'seasearch_token': os.environ['SEASEARCH_TOKEN'], 'interval': '1m',
                   'index_office_pdf': 'true'},
 }.items():
-    if not cfg.has_section(section): cfg.add_section(section)
-    for key, value in values.items(): cfg.set(section, key, value)
-buf = io.StringIO(); cfg.write(buf)
+    if not cfg.has_section(section):
+        cfg.add_section(section)
+    for key, value in values.items():
+        cfg.set(section, key, value)
+buf = io.StringIO()
+cfg.write(buf)
 # Check strict parsing before replacing a potentially damaged old file.
 configparser.ConfigParser(interpolation=None).read_string(buf.getvalue())
 save(path, buf.getvalue())
@@ -597,6 +771,7 @@ settings = {
     'ONLYOFFICE_EDIT_FILE_EXTENSION': ('docx', 'pptx', 'xlsx', 'csv'),
     'ENABLE_METADATA_MANAGEMENT': True,
     'METADATA_SERVER_URL': 'http://seafile-md-server:8084',
+    'ENABLE_VIDEO_THUMBNAIL': True,
 }
 text = text.rstrip() + '\n\n# BEGIN SEAFILE13_PRO MANAGED\n' + ''.join(f'{k} = {v!r}\n' for k, v in settings.items()) + '# END SEAFILE13_PRO MANAGED\n'
 ast.parse(text)
@@ -607,13 +782,12 @@ if path.exists():
     cfg.read_string(path.read_text())
 if not cfg.has_section('WEBDAV'):
     cfg.add_section('WEBDAV')
-for key, value in {'enabled': 'true', 'port': '8080', 'host': '0.0.0.0',
-                   'debug': 'false', 'share_name': '/seafdav',
-                   'workers': '5', 'timeout': '1200'}.items():
-    cfg.set('WEBDAV', key, value)
-buf = io.StringIO(); cfg.write(buf)
+for k, v in {'enabled': 'true', 'port': '8080', 'host': '0.0.0.0', 'debug': 'false', 'share_name': '/seafdav', 'workers': '5', 'timeout': '1200'}.items():
+    cfg.set('WEBDAV', k, v)
+buf = io.StringIO()
+cfg.write(buf)
 save(path, buf.getvalue())
-print('Pro 配置完成：SeaDoc / Wiki / Office / Metadata / SeaSearch / WebDAV。')
+print('Pro 配置完成：SeaDoc / Wiki / Office / Metadata / SeaSearch / 缩略图 / WebDAV。')
 PY
 cat > "$TARGET/compose.sh" <<'SH_HELPER'
 #!/usr/bin/env bash
@@ -635,6 +809,38 @@ mkdir .operation-lock 2>/dev/null || fail '已有操作或遗留 .operation-lock
 trap 'rmdir .operation-lock 2>/dev/null || true' EXIT
 trap 'echo "部署/验收失败。请运行 ./compose.sh ps 和 ./compose.sh logs；如需重新初始化，请先移除本项目容器，再自行清理部署目录。" >&2' ERR
 [[ ! -e ./data && ! -L ./data ]] || fail '仅支持首次初始化；data 已存在，请先移除本项目容器并自行清理部署目录后重试'
+
+# Preflight: fail fast before pulling large images or creating ./data.
+check_port_free() {
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    if ss -H -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\\])${port}$"; then
+      fail "宿主机端口 ${port} 已被占用；请更换 CADDY_HOST_PORT 或释放该端口"
+    fi
+  elif command -v lsof >/dev/null 2>&1; then
+    if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+      fail "宿主机端口 ${port} 已被占用；请更换 CADDY_HOST_PORT 或释放该端口"
+    fi
+  fi
+}
+
+check_filesystem_supported() {
+  local fstype=''
+  if command -v df >/dev/null 2>&1; then
+    fstype="$(df -T . 2>/dev/null | awk 'NR==2 {print $2}' || true)"
+  fi
+  case "$fstype" in
+    virtiofs|osxfs|fuse.osxfs|prl_fs|vboxsf)
+      fail "当前部署目录位于不兼容的共享文件系统 (${fstype})，无法保留 Office PostgreSQL 属主；请改用支持 Linux 权限的本地文件系统。" ;;
+  esac
+}
+
+check_filesystem_supported
+check_port_free "$CADDY_HOST_PORT"
+if [[ "$EXTERNAL_REVERSE_PROXY" == 0 && "$SEAFILE_SERVER_PROTOCOL" == https ]]; then
+  check_port_free 80
+fi
+
 command -v "$DOCKER_COMMAND" >/dev/null || fail '请安装并启动 Docker'
 command -v "${COMPOSE_CMD[0]}" >/dev/null || fail '找不到 Compose 命令'
 "$DOCKER_COMMAND" info >/dev/null
@@ -648,7 +854,7 @@ WAIT="${DEPLOY_TIMEOUT:-600}"
 if [[ "${PULL:-0}" == 1 ]]; then dc pull; fi
 # Seed pristine image data before using bind mounts (empty mounts hide image files).
 # This initializes a NEW directory only. It never reads an existing Office container.
-office_image="${IMAGE_PREFIX}${ONLYOFFICE_IMAGE}"
+office_image="$ONLYOFFICE_IMAGE"
 if ! "$DOCKER_COMMAND" image inspect "$office_image" >/dev/null 2>&1; then
   "$DOCKER_COMMAND" pull "$office_image"
 fi
@@ -688,14 +894,14 @@ cd "$(dirname "$0")"
 source ./common.sh
 load_env .env
 dc exec -T -e VERIFY_USERNAME -e VERIFY_PASSWORD -e VERIFY_TOKEN -e VERIFY_TIMEOUT \
-  -e VERIFY_WEBDAV_USERNAME -e VERIFY_WEBDAV_PASSWORD \
-  seafile python3 - < verify.py
+  -e VERIFY_WEBDAV_USERNAME -e VERIFY_WEBDAV_PASSWORD seafile python3 - < verify.py
 PUBLIC_URL="$SEAFILE_SERVER_PROTOCOL://$SEAFILE_SERVER_HOSTNAME"
 [[ "$(curl --noproxy '*' --fail --silent --show-error --max-time 20 "$PUBLIC_URL/api2/ping/")" == *pong* ]] || fail '宿主机主地址验收失败'
 echo 'PASS 宿主机主地址访问'
 SH_HELPER
 cat > "$TARGET/verify.py" <<'PY'
 """Public-route smoke tests. Delete only resources created by this invocation."""
+import io
 import json
 import os
 import sys
@@ -745,11 +951,19 @@ repo = wiki = None
 failed = False
 try:
     wait('Seafile 主地址', lambda: check_text('/api2/ping/', 'pong'))
+    ping_headers = {k.lower(): v for k, v in request('GET', '/api2/ping/').headers.items()}
+    leaked = [h for h in ('server', 'via', 'x-powered-by') if h in ping_headers]
+    if leaked:
+        raise CheckError('响应头仍暴露服务端指纹: ' + ', '.join(leaked))
+    if session.get(base + '/onlyofficeds/info/info.json', timeout=20, allow_redirects=False).status_code != 404:
+        raise CheckError('ONLYOFFICE info 端点未被屏蔽')
+    print('PASS 响应头指纹清理与敏感探测路径拦截', flush=True)
     wait('SeaDoc 主地址', lambda: check_text('/sdoc-server/', 'Welcome to sdoc-server'))
     wait('SeaDoc Socket.IO 握手', lambda: check_text('/socket.io/?EIO=4&transport=polling', '"sid"'))
     wait('ONLYOFFICE 健康', lambda: check_text('/onlyofficeds/healthcheck', 'true'))
     wait('ONLYOFFICE 编辑器脚本', lambda: check_text('/onlyofficeds/web-apps/apps/api/documents/api.js', 'DocsAPI'))
     wait('Notification 主地址', lambda: check_text('/notification/ping', 'pong'))
+    wait('Thumbnail 主地址', lambda: check_text('/thumbnail/ping', 'pong'))
     username = os.getenv('VERIFY_USERNAME') or os.environ['INIT_SEAFILE_ADMIN_EMAIL']
     password = os.getenv('VERIFY_PASSWORD') or os.environ['INIT_SEAFILE_ADMIN_PASSWORD']
     token = os.getenv('VERIFY_TOKEN') or request('POST', '/api2/auth-token/', data={'username': username, 'password': password}).json()['token']
@@ -767,11 +981,10 @@ try:
         raise CheckError('上传下载内容不一致')
     print('PASS 资料库创建、上传、下载内容校验', flush=True)
 
-    # The API token is not a WebDAV password. Use a dedicated password if supplied.
+    # API token is not a WebDAV password. A separate app password may be supplied.
     dav = requests.Session()
     dav.trust_env = False
-    dav.auth = (os.getenv('VERIFY_WEBDAV_USERNAME') or username,
-                os.getenv('VERIFY_WEBDAV_PASSWORD') or password)
+    dav.auth = (os.getenv('VERIFY_WEBDAV_USERNAME') or username, os.getenv('VERIFY_WEBDAV_PASSWORD') or password)
     davroot = base + '/seafdav/'
     def dav_request(method, path, expected, **kwargs):
         r = dav.request(method, davroot + path, timeout=30, allow_redirects=False, **kwargs)
@@ -792,13 +1005,28 @@ try:
     dav_request('DELETE', dav_new, (200, 204))
     print('PASS WebDAV 写入、重命名、内容校验、删除', flush=True)
 
+    # Use real PNG data and route through the independent thumbnail server.
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new('RGB', (640, 480), (40, 120, 200)).save(buf, format='PNG')
+    request('POST', upload, data={'parent_dir': '/'}, files={'file': ('check.png', buf.getvalue(), 'image/png')})
+    def thumbnail():
+        r = request('GET', f'/thumbnail/{repo}/256/check.png')
+        if not r.headers.get('Content-Type', '').startswith('image/'):
+            raise CheckError('缩略图未返回图像')
+        im = Image.open(io.BytesIO(r.content))
+        im.load()
+        if max(im.size) > 256 or min(im.size) == 0:
+            raise CheckError('缩略图尺寸异常')
+    wait('实际图片缩略图生成', thumbnail)
+
     meta = f'/api/v2.1/repos/{repo}/metadata/'
     request('PUT', meta, json={'enabled': True})
     views = request('GET', meta + 'views/').json()['views']
     view_id = views[0]['_id']
     def metadata():
         r = request('GET', meta + 'records/', params={'view_id': view_id}).json()
-        if 'check.txt' not in json.dumps(r):
+        if 'check.png' not in json.dumps(r):
             raise CheckError('元数据还未索引测试文件')
     wait('Metadata 文件记录初始化', metadata)
     request('POST', upload, data={'parent_dir': '/'}, files={'file': ('metadata-new.txt', payload, 'text/plain')})
@@ -843,15 +1071,15 @@ if failed:
     sys.exit(1)
 PY
 cat > "$TARGET/README.txt" <<EOF
-Seafile 13 Pro 部署（含 SeaSearch 全文搜索、WebDAV）
+Seafile 13 Pro 部署（含 SeaSearch 全文搜索、缩略图、WebDAV）
 主地址: $SEAFILE_SERVER_PROTOCOL://$SEAFILE_SERVER_HOSTNAME
 WebDAV: $SEAFILE_SERVER_PROTOCOL://$SEAFILE_SERVER_HOSTNAME/seafdav/
-账号及随机初始密码: .env 的 INIT_SEAFILE_ADMIN_EMAIL / INIT_SEAFILE_ADMIN_PASSWORD
+账号及随机初始密码: .env 的 INIT_SEAFILE_ADMIN_EMAIL / INIT_SEAFILE_ADMIN_PASSWORD（首次登录后建议修改初始密码）
 ./deploy.sh 执行初始化；./verify.sh 业务验收；./compose.sh ps / logs 查看状态。
 PULL=1 ./deploy.sh 才主动刷新已有镜像；缺少镜像时 Compose 自动拉取。
 本脚本只初始化空目录，不包含旧版本识别、迁移或升级逻辑。
 请勿修改项目名/容器前缀后直接复用运行中的目录；不要将 CE 数据直接混用到本目录。
-全部持久化数据位于本目录 data/；不使用项目命名卷。
+全部持久化数据位于本目录 data/；不使用项目命名卷；Caddy 使用静态 Caddyfile，不挂载 Docker socket。
 浏览器与容器必须能访问主地址；内网 IP 次要入口不承诺完整协同/Office/登录行为。
 外部反代必须转发 Host、X-Forwarded-Proto 及 WebSocket，配置实际代理来源到可信代理列表。
 验收会创建并删除测试资料库和 Wiki，回收站可能保留测试记录。
@@ -863,7 +1091,7 @@ chmod 700 "$TARGET/compose.sh" "$TARGET/deploy.sh" "$TARGET/verify.sh"
 for file in common.sh compose.sh deploy.sh verify.sh; do
   bash -n "$TARGET/$file"
 done
-for file in docker-compose.yml common.sh configure.py verify.py verify.sh deploy.sh compose.sh README.txt; do
+for file in Caddyfile docker-compose.yml common.sh configure.py verify.py verify.sh deploy.sh compose.sh README.txt; do
   mv "$TARGET/$file" "$DEPLOY_TARGET/$file"
 done
 rmdir "$STAGE"

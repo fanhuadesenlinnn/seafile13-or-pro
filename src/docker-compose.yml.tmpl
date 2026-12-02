@@ -1,0 +1,269 @@
+name: ${COMPOSE_PROJECT_NAME:-@@DEFAULT_CONTAINER_PREFIX@@}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  db:
+    image: ${SEAFILE_DB_IMAGE}
+    container_name: ${CONTAINER_PREFIX}-db
+    restart: unless-stopped
+    logging: *default-logging
+    command: --lower-case-table-names=1
+    environment:
+      MYSQL_ROOT_PASSWORD: ${INIT_SEAFILE_MYSQL_ROOT_PASSWORD}
+      MYSQL_LOG_CONSOLE: "true"
+      MARIADB_AUTO_UPGRADE: "1"
+    volumes:
+      - ./data/mysql:/var/lib/mysql
+    networks:
+      - seafile-net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/usr/local/bin/healthcheck.sh",
+          "--connect",
+          "--mariadbupgrade",
+          "--innodb_initialized",
+        ]
+      interval: 20s
+      start_period: 30s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: ${SEAFILE_REDIS_IMAGE}
+    container_name: ${CONTAINER_PREFIX}-redis
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - ./data/redis:/data
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    command:
+      - /bin/sh
+      - -c
+      - exec redis-server --requirepass "$$REDIS_PASSWORD" --appendonly yes
+    healthcheck:
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -qx PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    networks:
+      - seafile-net
+@@COMPOSE_SEASEARCH_SERVICE@@
+  seafile:
+    image: ${SEAFILE_IMAGE}
+    container_name: ${CONTAINER_PREFIX}-seafile
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - ./data/seafile:/shared
+    environment:
+      SEAFILE_MYSQL_DB_HOST: db
+      SEAFILE_MYSQL_DB_PORT: "3306"
+      SEAFILE_MYSQL_DB_USER: seafile
+      SEAFILE_MYSQL_DB_PASSWORD: ${SEAFILE_MYSQL_DB_PASSWORD}
+      INIT_SEAFILE_MYSQL_ROOT_PASSWORD: ${INIT_SEAFILE_MYSQL_ROOT_PASSWORD}
+      SEAFILE_MYSQL_DB_CCNET_DB_NAME: ccnet_db
+      SEAFILE_MYSQL_DB_SEAFILE_DB_NAME: seafile_db
+      SEAFILE_MYSQL_DB_SEAHUB_DB_NAME: seahub_db
+      TIME_ZONE: ${TIME_ZONE:-Asia/Shanghai}
+      SEAFILE_SERVER_HOSTNAME: ${SEAFILE_SERVER_HOSTNAME}
+      SEAFILE_SERVER_PROTOCOL: ${SEAFILE_SERVER_PROTOCOL:-http}
+      INIT_SEAFILE_ADMIN_EMAIL: ${INIT_SEAFILE_ADMIN_EMAIL}
+      INIT_SEAFILE_ADMIN_PASSWORD: ${INIT_SEAFILE_ADMIN_PASSWORD}
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY}
+      MD_FILE_COUNT_LIMIT: ${MD_FILE_COUNT_LIMIT}
+      ENABLE_GO_FILESERVER: "true"
+      ENABLE_SEADOC: "true"
+      SEADOC_SERVER_URL: ${SEAFILE_SERVER_PROTOCOL}://${SEAFILE_SERVER_HOSTNAME}/sdoc-server
+      ONLYOFFICE_JWT_SECRET: ${ONLYOFFICE_JWT_SECRET}
+@@COMPOSE_SEAFILE_EXTRA_ENV@@      CACHE_PROVIDER: redis
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      ENABLE_NOTIFICATION_SERVER: "true"
+      NOTIFICATION_SERVER_URL: ${SEAFILE_SERVER_PROTOCOL}://${SEAFILE_SERVER_HOSTNAME}/notification
+      INNER_NOTIFICATION_SERVER_URL: http://notification-server:8083
+      ENABLE_SEAFILE_AI: "false"
+      ENABLE_FACE_RECOGNITION: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:80 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 8
+      start_period: 90s
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - seafile-net
+
+  onlyoffice:
+    image: ${ONLYOFFICE_IMAGE}
+    container_name: ${CONTAINER_PREFIX}-onlyoffice
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - ./data/onlyoffice/data:/var/www/onlyoffice/Data
+      - ./data/onlyoffice/logs:/var/log/onlyoffice
+      - ./data/onlyoffice/lib:/var/lib/onlyoffice
+      - ./data/onlyoffice/postgresql:/var/lib/postgresql
+      - ./data/onlyoffice/rabbitmq:/var/lib/rabbitmq
+      - ./data/onlyoffice/redis:/var/lib/redis
+      - ./data/onlyoffice/fonts:/usr/share/fonts/truetype/custom
+    environment:
+      JWT_ENABLED: "true"
+      JWT_SECRET: ${ONLYOFFICE_JWT_SECRET}
+      ALLOW_PRIVATE_IP_ADDRESS: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost/healthcheck | grep -qx true"]
+      start_period: 120s
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    networks:
+      - seafile-net
+
+  seadoc:
+    image: ${SEADOC_IMAGE}
+    container_name: ${CONTAINER_PREFIX}-seadoc
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - ./data/seadoc:/shared
+    environment:
+      DB_HOST: db
+      DB_PORT: "3306"
+      DB_USER: seafile
+      DB_PASSWORD: ${SEAFILE_MYSQL_DB_PASSWORD}
+      DB_NAME: seahub_db
+      TIME_ZONE: ${TIME_ZONE:-Asia/Shanghai}
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY}
+      SEAHUB_SERVICE_URL: http://seafile
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - seafile-net
+
+  caddy:
+    image: ${SEAFILE_CADDY_IMAGE}
+    container_name: ${CONTAINER_PREFIX}-caddy
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - target: ${CADDY_CONTAINER_PORT}
+        published: "${CADDY_HOST_PORT}"
+        host_ip: "${CADDY_BIND_ADDRESS}"
+        protocol: tcp
+      # HTTPS_CHALLENGE_PORT
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./data/caddy:/data
+      - ./data/caddy-config:/config
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:2019/config/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - seafile-net
+
+  seafile-md-server:
+    image: ${MD_IMAGE}
+    container_name: ${CONTAINER_PREFIX}-seafile-md-server
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - ./data/seafile:/shared
+    environment:
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:?Variable is not set or empty}
+      SEAFILE_MYSQL_DB_HOST: db
+      SEAFILE_MYSQL_DB_PORT: "3306"
+      SEAFILE_MYSQL_DB_USER: seafile
+      SEAFILE_MYSQL_DB_PASSWORD: ${SEAFILE_MYSQL_DB_PASSWORD:?Variable is not set or empty}
+      SEAFILE_MYSQL_DB_SEAFILE_DB_NAME: seafile_db
+      SEAFILE_LOG_TO_STDOUT: "false"
+      MD_PORT: "8084"
+      MD_LOG_LEVEL: info
+      MD_MAX_CACHE_SIZE: 1GB
+      MD_CHECK_UPDATE_INTERVAL: 30m
+      MD_FILE_COUNT_LIMIT: ${MD_FILE_COUNT_LIMIT:-100000}
+      MD_STORAGE_TYPE: disk
+      CACHE_PROVIDER: redis
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Variable is not set or empty}
+    depends_on:
+      db:
+        condition: service_healthy
+      seafile:
+        condition: service_healthy
+    networks:
+      - seafile-net
+
+  notification-server:
+    image: ${NOTIFICATION_SERVER_IMAGE}
+    container_name: ${CONTAINER_PREFIX}-notification-server
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - ./data/seafile/seafile/logs:/shared/seafile/logs
+    environment:
+      SEAFILE_MYSQL_DB_HOST: db
+      SEAFILE_MYSQL_DB_PORT: "3306"
+      SEAFILE_MYSQL_DB_USER: seafile
+      SEAFILE_MYSQL_DB_PASSWORD: ${SEAFILE_MYSQL_DB_PASSWORD:?Variable is not set or empty}
+      SEAFILE_MYSQL_DB_CCNET_DB_NAME: ccnet_db
+      SEAFILE_MYSQL_DB_SEAFILE_DB_NAME: seafile_db
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:?Variable is not set or empty}
+      SEAFILE_LOG_TO_STDOUT: "false"
+      NOTIFICATION_SERVER_LOG_LEVEL: info
+    depends_on:
+      db:
+        condition: service_healthy
+      seafile:
+        condition: service_healthy
+    networks:
+      - seafile-net
+
+  thumbnail-server:
+    image: ${THUMBNAIL_SERVER_IMAGE}
+    container_name: ${CONTAINER_PREFIX}-thumbnail-server
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - ./data/seafile:/shared
+    environment:
+      TIME_ZONE: ${TIME_ZONE}
+      SEAFILE_MYSQL_DB_HOST: db
+      SEAFILE_MYSQL_DB_PORT: "3306"
+      SEAFILE_MYSQL_DB_USER: seafile
+      SEAFILE_MYSQL_DB_PASSWORD: ${SEAFILE_MYSQL_DB_PASSWORD}
+      SEAFILE_MYSQL_DB_CCNET_DB_NAME: ccnet_db
+      SEAFILE_MYSQL_DB_SEAFILE_DB_NAME: seafile_db
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY}
+      INNER_SEAHUB_SERVICE_URL: http://seafile
+      THUMBNAIL_IMAGE_ORIGINAL_SIZE_LIMIT: ${THUMBNAIL_IMAGE_ORIGINAL_SIZE_LIMIT}
+      SEAF_SERVER_STORAGE_TYPE: disk
+      NON_ROOT: "false"
+    depends_on:
+      db:
+        condition: service_healthy
+      seafile:
+        condition: service_healthy
+    networks:
+      - seafile-net
+
+networks:
+  seafile-net:
+    name: ${COMPOSE_PROJECT_NAME:-@@DEFAULT_CONTAINER_PREFIX@@}_seafile-net

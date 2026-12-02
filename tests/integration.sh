@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 case "$TEST_HOSTNAME" in localhost|127.*) echo '测试主地址不能使用容器回环地址' >&2; exit 2;; esac
 case "${TEST_EDITION:-ce}" in
   ce) script=init-seafile13ce.sh;;
-  pro) script=init-seafile13pro-fixed-v2.sh;;
+  pro) script=init-seafile13pro.sh;;
   *) echo 'TEST_EDITION 必须是 ce 或 pro' >&2; exit 2;;
 esac
 run_id="$(date +%Y%m%d%H%M%S)-$$"

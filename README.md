@@ -1,35 +1,38 @@
-# Seafile 13 CE / Pro 单脚本初始化
+# Seafile 13 一键初始化脚本（CE / Pro）
 
-选一个版本，只复制对应的 **一个脚本** 到服务器即可。脚本自动生成配置、启动全部服务并执行业务验收，不需要另外下载模板，也不依赖宿主机 Python。
+把对应版本的**单个脚本**复制到服务器就能完成整套 Seafile 13 的首次部署：自动生成配置与随机密钥、拉起全部容器并跑完业务验收，不需要额外下载模板，也不依赖宿主机 Python。
 
-- 社区版：`init-seafile13ce.sh`，不包含全文检索，增加独立缩略图服务和 WebDAV。
-- 专业版：`init-seafile13pro-fixed-v2.sh`，包含 SeaSearch 全文检索和 WebDAV；授权条件遵循 Seafile Pro。
+- **社区版**：[init-seafile13ce.sh](init-seafile13ce.sh)
+- **专业版**：[init-seafile13pro.sh](init-seafile13pro.sh)（含 SeaSearch 全文检索；授权遵循 Seafile Pro 规则）
 
-两个脚本都只负责**首次部署**，不提供迁移、接管旧实例或升级流程；生成的 `deploy.sh` 也拒绝复用已有数据。部署目录非空时拒绝覆盖。所有服务的持久化数据均在指定部署目录的 `data/` 下，没有需要另行寻找的 Docker 数据卷。
+两个脚本由仓库内的 `src/` 模板通过 `python3 build.py` 统一生成，平时直接拿根目录下的脚本去部署即可。
 
-## 功能
+> **定位说明**：只负责**全新空目录的首次部署**，不接管旧实例，也不做版本升级或数据迁移。所有持久化数据都放在部署目录的 `data/` 下，不依赖隐藏的 Docker 命名卷，方便整体备份或清理。
 
-| 功能 | CE | Pro |
-| --- | --- | --- |
+## 包含的能力
+
+| 能力 | CE | Pro |
+| --- | :-: | :-: |
 | Seafile 13 网盘、同步与分享 | ✓ | ✓ |
-| MariaDB、Redis 密码认证和 AOF 持久化 | ✓ | ✓ |
-| SeaDoc 2、Wiki | ✓ | ✓ |
-| ONLYOFFICE 预览编辑、JWT、同域反代 | ✓ | ✓ |
-| Metadata 扩展属性、Notification 通知 | ✓ | ✓ |
-| 独立 Thumbnail 服务、视频缩略图配置 | ✓ | 未添加 |
-| WebDAV 读写与重命名 | ✓ | ✓ |
-| SeaSearch 全文检索 | 不包含 | ✓ |
-| Caddy HTTP/HTTPS、外部反代、镜像代理、多实例隔离 | ✓ | ✓ |
+| MariaDB 10.11 + Redis 7（密码认证 + AOF 持久化） | ✓ | ✓ |
+| SeaDoc 2 在线协同文档 & Wiki | ✓ | ✓ |
+| ONLYOFFICE 预览与编辑（JWT 鉴权、同域反代） | ✓ | ✓ |
+| Metadata 扩展属性 & Notification 实时通知 | ✓ | ✓ |
+| 独立 Thumbnail 缩略图服务（含视频缩略图） | ✓ | ✓ |
+| WebDAV 读写与重命名（`/seafdav/`） | ✓ | ✓ |
+| SeaSearch 正文全文检索 | — | ✓ |
+| 官方 Caddy 静态 `Caddyfile` 入口（不挂载 `docker.sock`、剥离服务端响应头指纹） | ✓ | ✓ |
 
-“未添加”表示脚本没有配置该功能，不表示产品不支持。服务启动及 API 验收不等于所有浏览器交互均已测试，详见 [测试说明](docs/testing.md)。
+## 环境要求
 
-## 使用
+- Linux 主机或虚拟机（本地文件系统，需支持 Linux UID/GID 权限；不要直接部署在 OrbStack/Docker Desktop 的 macOS 共享目录里，否则 ONLYOFFICE 内置 PostgreSQL 会因属主问题启动失败）
+- Bash 3.2+、OpenSSL、curl、Docker 及 Compose v2.20+（自动兼容普通 `docker` 和懒猫微服 `pg-docker`）
 
-部署目录须位于支持 Linux UID/GID 和权限的本地文件系统。OrbStack 的 macOS 共享目录不满足 Office PostgreSQL 的属主要求；应在 Linux 主机/虚拟机内部署，脚本会提前检查并拒绝不兼容挂载。
+## 快速开始
 
-要求 Bash 3.2+、OpenSSL、curl、Docker 和 Compose v2.20+。支持普通 Docker、`pg-docker`，镜像必须支持服务端 CPU 架构。脚本不会安装 Docker。
+### 1. 局域网 / HTTP 直出
 
-修改脚本顶部的“常用修改配置”，一般只需设置访问域名/IP、端口和管理员邮箱；每项都有简短备注。也可直接传环境变量：
+最简单的方式是直接通过环境变量传入访问地址和管理员邮箱（也可以直接编辑脚本顶部的配置区）：
 
 ```bash
 SEAFILE_SERVER_HOSTNAME=192.168.1.100 \
@@ -37,17 +40,29 @@ INIT_SEAFILE_ADMIN_EMAIL=admin@example.com \
 bash init-seafile13ce.sh ./deployments/seafile13-ce
 ```
 
-专业版把脚本和目录分别换成 `init-seafile13pro-fixed-v2.sh`、`./deployments/seafile13-pro`。默认 HTTP 端口为 `28080`。宿主机和所有容器都必须能访问所填主地址，不能使用容器回环地址 `127.0.0.1`。
+专业版只需换成 `init-seafile13pro.sh` 和目标目录。默认端口为 `28080`，宿主机和容器内部都必须能访问你填的地址（不要填 `127.0.0.1`）。
 
-初始管理员密码保存在部署目录 `.env` 的 `INIT_SEAFILE_ADMIN_PASSWORD` 中；数据库密码和 JWT 密钥也自动随机生成，不打印到日志。
+部署完成后，随机生成的初始管理员密码、数据库密码和 JWT 密钥都保存在部署目录的 `.env` 中（权限 `600`，不会打印到终端日志），**首次登录后建议尽快修改管理员密码**。
 
-如需先检查生成结果，在命令前加 `GENERATE_ONLY=1`，然后进入部署目录执行 `bash deploy.sh` 完成初始化。正常部署不需要此选项。首次启动 Office 前，脚本会将镜像自带的初始数据库等文件复制到 `data/onlyoffice/`，这是空目录初始化，不读取任何旧实例数据。
+如果想先看生成的配置再手动启动，加一个 `GENERATE_ONLY=1`：
 
-## HTTPS 和外部反代
+```bash
+GENERATE_ONLY=1 SEAFILE_SERVER_HOSTNAME=192.168.1.100 bash init-seafile13ce.sh ./deployments/seafile13-ce
+cd ./deployments/seafile13-ce && ./deploy.sh
+```
 
-Caddy 直接管理 HTTPS：设置 `SEAFILE_SERVER_PROTOCOL=https`，域名 DNS 指向服务器并开放标准 80/443 端口。
+### 2. HTTPS 访问
 
-已有 Nginx/OpenResty/FRP 的 HTTPS 入口：
+**方式 A：Caddy 自动签发证书**（域名已解析到本机且开放 80/443）：
+
+```bash
+SEAFILE_SERVER_HOSTNAME=files.example.com \
+SEAFILE_SERVER_PROTOCOL=https \
+INIT_SEAFILE_ADMIN_EMAIL=admin@example.com \
+bash init-seafile13ce.sh ./deployments/seafile13-ce
+```
+
+**方式 B：前面已有 Nginx / OpenResty / FRP 终结 HTTPS**：
 
 ```bash
 SEAFILE_SERVER_HOSTNAME=files.example.com \
@@ -58,54 +73,48 @@ CADDY_TRUSTED_PROXIES='192.168.1.20/32' \
 bash init-seafile13ce.sh ./deployments/seafile13-ce
 ```
 
-可信代理填写 Caddy 实际看到的来源 IP/CIDR。外层需要保留 Host、传递协议并支持 WebSocket；脚本不会配置 VPS、FRP 或外层证书。Office 反代明确传递最终访问协议，并交由 Caddy 处理来源地址链。详见 [反向代理说明](docs/reverse-proxy.md)。
+外层反代配置示例与安全防扫描建议见 [反向代理说明](docs/reverse-proxy.md)。
 
-两个版本都会启用 `/seafdav/`。如需同时用公网域名和局域网 IP，可在 `CADDY_SITE` 中列出两个 HTTP 内层站点；WebDAV 路由对两者生效。局域网 HTTP 会明文传输登录凭据，实际使用优先选择 HTTPS 地址。
+## 常用环境变量
 
-## 其他常用配置
+| 变量 | 说明 |
+| --- | --- |
+| `IMAGE_PREFIX` | 镜像加速代理，不带协议（如 `hubproxy.linkzen.cc`）。会自动给官方镜像补 `library/`，并跳过已自带 registry 域名的自定义镜像 |
+| `CONTAINER_PREFIX` | 多实例隔离前缀，配合不同的部署目录和端口即可同机多开 |
+| `CADDY_BIND_ADDRESS` | 本机监听地址，默认 `0.0.0.0`；仅同机反代可改为 `127.0.0.1` 或 `::1` |
+| `CADDY_TRUSTED_PROXIES` | 外部反代场景下 Caddy 实际看到的代理来源 IP/CIDR（支持 IPv4/IPv6，空格分隔） |
+| `SEASEARCH_ARCH` | 仅 Pro：`GENERATE_ONLY=1` 跨架构生成时可指定 `amd64` 或 `arm64` |
+| `DEPLOY_TIMEOUT` / `VERIFY_TIMEOUT` | 默认 `600` / `300` 秒，低配或慢网机器可适当调大 |
 
-- `IMAGE_PREFIX=mirror.example.com`：镜像代理，不带协议，作用于全部镜像。
-- `CONTAINER_PREFIX=seafile-second`：多实例时配合不同端口和部署目录使用；容器、网络、Caddy 标签隔离。
-- `DOCKER_COMMAND=pg-docker`、`DOCKER_COMPOSE_COMMAND='pg-docker compose'`：可手动指定 Docker 命令。
-- `DOCKER_SOCKET`：Docker 服务端的 socket，懒猫可按实际路径设置。
-- `DEPLOY_TIMEOUT=900 VERIFY_TIMEOUT=600`：慢机器可增加等待时间。
+脚本默认使用 `13.0-latest` 等通道标签；若生产环境需要完全可复现的版本，可在脚本配置区将镜像锁定为已验证的具体版本号（如 `13.0.28`）。
 
-镜像在“一般不需要修改配置”中。首次部署可固定版本或 registry digest；默认 `13.0-latest` 等通道未来会变化，本仓库测试只覆盖记录中的镜像。此项目不实现已有数据的镜像/数据库升级。
+## 日常管理与重来
 
-## 文件、状态与重新初始化
-
-脚本生成 `.env`、`docker-compose.yml` 和部署/验收辅助文件；它们是运行产物，不需要事先准备。
+进入部署目录后，所有操作都通过自带的辅助脚本完成：
 
 ```bash
 cd deployments/seafile13-ce
-./compose.sh ps
+./compose.sh ps                  # 查看服务状态
 ./compose.sh logs --tail=100 seafile
-./verify.sh
-./compose.sh stop   # 停止服务
-./compose.sh down   # 移除本项目容器和网络，保留目录中的数据
+./verify.sh                      # 随时重跑业务验收
+./compose.sh stop                # 停止服务
+./compose.sh down                # 停止并移除容器和网络（保留 data/ 数据）
 ```
 
-数据包括 `data/mysql`、`data/seafile`、`data/redis`、`data/seadoc`、`data/caddy*`、`data/onlyoffice`，Pro 另有 `data/seasearch`。Office 的 PostgreSQL、Redis、RabbitMQ、字体、日志和业务数据均挂载到该目录。
+- **数据位置**：全部在部署目录的 `data/` 下（`mysql`、`seafile`、`redis`、`seadoc`、`caddy*`、`onlyoffice`，Pro 还有 `seasearch`）。备份前先 `./compose.sh stop`，再打包整个部署目录即可。
+- **日志轮转**：所有容器默认开启 `json-file` 轮转（单文件 10MB，保留 3 份），避免长期运行打满磁盘。
+- **失败后重来**：先执行 `./compose.sh down` 停掉容器，再手动删除部署目录重新运行初始化脚本。脚本永远不会替你删数据。
 
-**如果失败后想从头开始：先在部署目录运行 `./compose.sh down`，再自行删除该部署目录，最后重新执行主脚本。** 删除目录会丢失全部数据和凭据；仅删除目录不会停止还在运行的容器。脚本不会替你删除数据。
-
-备份时保留整个部署目录；先停止服务再复制，避免直接复制正在写入的数据库文件。配置文件中的 `.before-deploy-*` 只是配置备份。
-
-## 测试
+## 开发与测试
 
 ```bash
-bash tests/run.sh
-TEST_EDITION=ce TEST_HOSTNAME=192.168.1.100 bash tests/integration.sh
-TEST_EDITION=pro TEST_HOSTNAME=192.168.1.100 bash tests/integration.sh
+python3 build.py          # 从 src/ 重新生成两个单脚本
+bash tests/run.sh         # 离线回归 + 单源一致性检查 + 语法校验
 ```
 
-离线回归使用 Python 标准库；Compose 渲染需要 Docker CLI。真实集成测试需要 Docker 服务，创建独立项目，结束后移除测试容器并保留忽略目录中的数据。覆盖范围及限制见 [测试说明](docs/testing.md)。
+真实环境集成测试与验收边界见 [测试说明](docs/testing.md)。
 
-默认部署目录、凭据、数据及测试产物均被 Git 忽略；如果改用仓库内其他路径，需自行添加忽略规则。
+## 参考文档
 
-## 官方参考
-
-- [CE 13 部署](https://manual.seafile.com/13.0/setup/setup_ce_by_docker/)
-- [SeaDoc](https://manual.seafile.com/13.0/extension/setup_seadoc/)、[ONLYOFFICE](https://manual.seafile.com/13.0/extension/only_office/)
-- [Metadata](https://manual.seafile.com/13.0/extension/metadata-server/)、[Notification](https://manual.seafile.com/13.0/extension/notification-server/)
-- [Thumbnail](https://manual.seafile.com/13.0/extension/thumbnail-server/)、[WebDAV](https://manual.seafile.com/13.0/extension/webdav/)
+- [Seafile 13 官方 Docker 部署](https://manual.seafile.com/13.0/setup/setup_ce_by_docker/)
+- [SeaDoc](https://manual.seafile.com/13.0/extension/setup_seadoc/) · [ONLYOFFICE](https://manual.seafile.com/13.0/extension/only_office/) · [Metadata](https://manual.seafile.com/13.0/extension/metadata-server/) · [Notification](https://manual.seafile.com/13.0/extension/notification-server/) · [Thumbnail](https://manual.seafile.com/13.0/extension/thumbnail-server/) · [WebDAV](https://manual.seafile.com/13.0/extension/webdav/)
