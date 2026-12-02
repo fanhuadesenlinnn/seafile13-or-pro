@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "edition": "pro",
+  "images": {
+    "seafile": "seafileltd/seafile-pro-mc:13.0-latest",
+    "db": "mariadb:10.11",
+    "redis": "redis:7-alpine",
+    "caddy": "caddy:2-alpine",
+    "seasearch": "seafileltd/seasearch:1.0-latest",
+    "seadoc": "seafileltd/sdoc-server:2.0-latest",
+    "onlyoffice": "onlyoffice/documentserver:8.1.0.1",
+    "seafile-md-server": "seafileltd/seafile-md-server:13.0-latest",
+    "notification-server": "seafileltd/notification-server:13.0-latest",
+    "thumbnail-server": "seafileltd/thumbnail-server:13.0-latest"
+  },
+  "limits": {
+    "MD_FILE_COUNT_LIMIT": "100000",
+    "THUMBNAIL_IMAGE_ORIGINAL_SIZE_LIMIT": "256"
+  },
+  "seahub_common_settings": {
+    "ENABLE_WIKI": true,
+    "ENABLE_SEADOC": true,
+    "ENABLE_ONLYOFFICE": true,
+    "ONLYOFFICE_FILE_EXTENSION": [
+      "doc",
+      "docx",
+      "ppt",
+      "pptx",
+      "xls",
+      "xlsx",
+      "odt",
+      "fodt",
+      "odp",
+      "fodp",
+      "ods",
+      "fods",
+      "pps",
+      "ppsx",
+      "csv"
+    ],
+    "ONLYOFFICE_EDIT_FILE_EXTENSION": [
+      "docx",
+      "pptx",
+      "xlsx",
+      "csv"
+    ],
+    "ENABLE_METADATA_MANAGEMENT": true,
+    "ENABLE_VIDEO_THUMBNAIL": true
+  },
+  "seafdav_settings": {
+    "enabled": "true",
+    "port": "8080",
+    "host": "0.0.0.0",
+    "debug": "false",
+    "share_name": "/seafdav",
+    "workers": "5",
+    "timeout": "1200"
+  },
+  "seasearch_settings": {
+    "enabled": "true",
+    "interval": "1m",
+    "index_office_pdf": "true"
+  },
+  "md_server_env": {
+    "MD_PORT": "8084",
+    "MD_LOG_LEVEL": "info",
+    "MD_MAX_CACHE_SIZE": "1GB",
+    "MD_CHECK_UPDATE_INTERVAL": "30m",
+    "MD_STORAGE_TYPE": "disk"
+  },
+  "caddy_security_headers": [
+    "-Server",
+    "-Via",
+    "-X-Powered-By",
+    "-X-AspNet-Version",
+    "-X-AspNetMvc-Version",
+    "-X-Runtime",
+    "-X-Version",
+    "-X-Generator",
+    "X-Content-Type-Options \"nosniff\"",
+    "Referrer-Policy \"same-origin\""
+  ],
+  "caddy_blocked_paths": [
+    "/onlyofficeds/info/*"
+  ]
+}

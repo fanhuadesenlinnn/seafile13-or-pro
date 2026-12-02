@@ -1,10 +1,13 @@
-"""Build distributable single-file CE and Pro init scripts from src/ templates."""
+"""Build distributable single-file CE and Pro init scripts and LazyCat baseline from src/."""
+import json
 from pathlib import Path
 import stat
 import sys
 
 ROOT = Path(__file__).resolve().parent
 SRC = ROOT / 'src'
+sys.path.insert(0, str(SRC))
+from baseline import export_lazycat_baseline  # noqa: E402
 
 COMMON_ENV_KEYS = [
     'DEPLOYMENT_KIND',
@@ -244,6 +247,15 @@ def main(argv: list[str]) -> int:
             out_path.write_text(rendered, encoding='utf-8')
             out_path.chmod(out_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
             print(f'Built {cfg["OUTPUT"]}')
+    lazycat_baseline_path = SRC / 'lazycat' / 'content' / 'baseline.json'
+    lazycat_baseline_text = json.dumps(export_lazycat_baseline(), ensure_ascii=False, indent=2) + '\n'
+    if check_mode:
+        if not lazycat_baseline_path.exists() or lazycat_baseline_path.read_text(encoding='utf-8') != lazycat_baseline_text:
+            drifted.append('src/lazycat/content/baseline.json')
+    else:
+        lazycat_baseline_path.parent.mkdir(parents=True, exist_ok=True)
+        lazycat_baseline_path.write_text(lazycat_baseline_text, encoding='utf-8')
+        print('Built src/lazycat/content/baseline.json')
     if check_mode:
         if drifted:
             print(f'ERROR: Generated scripts are out of sync with src/: {", ".join(drifted)}', file=sys.stderr)

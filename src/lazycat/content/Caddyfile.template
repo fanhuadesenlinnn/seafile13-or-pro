@@ -1,0 +1,89 @@
+{
+    admin off
+    auto_https off
+}
+:@listenport@ {
+    header {
+        -Server
+        -Via
+        -X-Powered-By
+        -X-AspNet-Version
+        -X-AspNetMvc-Version
+        -X-Runtime
+        -X-Version
+        -X-Generator
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "same-origin"
+    }
+    @local_health {
+        path /__app_health
+        remote_ip 127.0.0.1 ::1
+    }
+    handle @local_health {
+        respond "ok" 200
+    }
+    @private_paths path /__app_health /__component_auth /__component_auth/* /onlyofficeds/info/*
+    handle @private_paths {
+        respond 404
+    }
+    @components path /onlyofficeds /onlyofficeds/* /sdoc-server /sdoc-server/* /socket.io /socket.io/* /notification /notification/* /thumbnail /thumbnail/*
+    handle @components {
+        header {
+            Cache-Control "private, no-store"
+            +Vary "Cookie, Authorization"
+            defer
+        }
+        route {
+            forward_auth @seafile@:80 {
+                uri /__component_auth/
+                header_up X-Forwarded-Proto @protocol@
+                @unauthenticated status 401
+                handle_response @unauthenticated {
+                    @navigation header Sec-Fetch-Mode navigate
+                    handle @navigation {
+                        redir * /accounts/login/?next=/ 303
+                    }
+                    handle {
+                        respond "请先登录 Seafile" 401
+                    }
+                    respond "请先登录 Seafile" 401
+                }
+            }
+            handle_path /onlyofficeds/* {
+                reverse_proxy @onlyoffice@:80 {
+                    header_up X-Forwarded-Host {http.request.hostport}/onlyofficeds
+                    header_up X-Forwarded-Proto @protocol@
+                }
+            }
+            handle /socket.io/* {
+                reverse_proxy @seadoc@:80
+            }
+            handle_path /sdoc-server/* {
+                reverse_proxy @seadoc@:80
+            }
+            handle_path /notification* {
+                reverse_proxy @notification-server@:8083
+            }
+            handle /thumbnail/ping {
+                rewrite * /ping
+                reverse_proxy @thumbnail-server@:80
+            }
+            handle /thumbnail/* {
+                reverse_proxy @thumbnail-server@:80
+            }
+            respond 404
+        }
+    }
+    @dav path /seafdav /seafdav/*
+    handle @dav {
+        reverse_proxy @seafile@:8080 {
+            header_up X-Forwarded-Proto @protocol@
+        }
+    }
+    handle {
+        reverse_proxy @seafile@:80 {
+            header_up X-Forwarded-Proto @protocol@
+            flush_interval -1
+        }
+    }
+}
